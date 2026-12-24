@@ -7,11 +7,11 @@
  *
  * Staff can read these, so titles and bodies never contain money amounts.
  */
-import { Types } from "mongoose";
-import { connectDb } from "@/lib/db";
+import { and, eq, sql } from "drizzle-orm";
+import { notifications, pharmacies, users, type NotificationType } from "@/db/schema";
+import { db } from "@/lib/db";
 import { formatDate, units } from "@/lib/format";
 import { mailEnabled, sendMail } from "@/lib/mail";
-import { Notification, Pharmacy, User, type NotificationType } from "@/models";
 import { getInsights, type Insights } from "@/services/insights";
 
 const RETURN_WARNING_DAYS = 14;
@@ -94,42 +94,53 @@ export function buildAlerts(insights: Insights, expiryAlertDays: number): Alert[
 
 /** Bring stored notifications in line with the current state of one pharmacy. */
 export async function syncAlerts(pharmacyId: string) {
-  await connectDb();
-  const tenantId = new Types.ObjectId(pharmacyId);
-  const pharmacy = await Pharmacy.findById(tenantId).lean();
+  const [pharmacy] = await db().select().from(pharmacies).where(eq(pharmacies.id, pharmacyId));
   if (!pharmacy) throw new Error("Pharmacy not found");
 
   const alerts = buildAlerts(await getInsights(pharmacyId), pharmacy.expiryAlertDays);
+  const keys = alerts.map((a) => a.key);
 
-  const removed = await Notification.deleteMany({
-    pharmacyId: tenantId,
-    key: { $nin: alerts.map((a) => a.key) },
-  });
+  const removed = await db()
+    .delete(notifications)
+    .where(
+      and(
+        eq(notifications.pharmacyId, pharmacyId),
+        sql`not (${notifications.key} = any(${sql.param(keys)}::text[]))`,
+      ),
+    )
+    .returning({ id: notifications.id });
 
-  let fresh: Alert[] = [];
-  if (alerts.length) {
-    const result = await Notification.bulkWrite(
-      alerts.map((a) => ({
-        updateOne: {
-          filter: { pharmacyId: tenantId, key: a.key },
-          update: {
-            $set: {
-              type: a.type,
-              title: a.title,
-              body: a.body,
-              medicineId: new Types.ObjectId(a.medicineId),
-            },
-            $setOnInsert: { read: false },
+  const fresh: Alert[] = [];
+  // in groups: one statement can only carry so many values
+  for (let at = 0; at < alerts.length; at += 1000) {
+    const group = alerts.slice(at, at + 1000).map((a) => ({ pharmacyId, ...a }));
+    // what gets inserted here is new; only one of two checks running together can claim it
+    const inserted = await db()
+      .insert(notifications)
+      .values(group)
+      .onConflictDoNothing()
+      .returning({ key: notifications.key });
+    const isNew = new Set(inserted.map((r) => r.key));
+    fresh.push(...alerts.slice(at, at + 1000).filter((a) => isNew.has(a.key)));
+
+    // the rest are already there: bring their wording up to date, keeping the read mark
+    const known = group.filter((a) => !isNew.has(a.key));
+    if (known.length)
+      await db()
+        .insert(notifications)
+        .values(known)
+        .onConflictDoUpdate({
+          target: [notifications.pharmacyId, notifications.key],
+          set: {
+            type: sql`excluded.type`,
+            title: sql`excluded.title`,
+            body: sql`excluded.body`,
+            medicineId: sql`excluded.medicine_id`,
           },
-          upsert: true,
-        },
-      })),
-      { ordered: false },
-    );
-    fresh = Object.keys(result.upsertedIds).map((i) => alerts[Number(i)]);
+        });
   }
 
-  return { pharmacy, fresh, total: alerts.length, resolved: removed.deletedCount };
+  return { pharmacy, fresh, total: alerts.length, resolved: removed.length };
 }
 
 /** What the daily job does for one pharmacy: sync alerts, then email owners the new ones. */
@@ -139,9 +150,12 @@ export async function runAlertJob(pharmacyId: string) {
 
   // demo accounts have made-up addresses
   if (fresh.length && !pharmacy.isDemo && mailEnabled()) {
-    const owners = await User.find({ pharmacyId: pharmacy._id, role: "owner", active: true })
-      .select("email")
-      .lean();
+    const owners = await db()
+      .select({ email: users.email })
+      .from(users)
+      .where(
+        and(eq(users.pharmacyId, pharmacy.id), eq(users.role, "owner"), eq(users.active, true)),
+      );
     const shown = fresh.slice(0, 50);
     const text = [
       `New alerts for ${pharmacy.name}:`,

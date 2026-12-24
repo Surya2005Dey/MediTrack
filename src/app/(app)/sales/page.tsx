@@ -1,10 +1,12 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { and, asc, desc, eq, gt, gte } from "drizzle-orm";
 import { PackageSearch, Pill, Receipt } from "lucide-react";
 import { EmptyState, PageHeader, SectionHeader } from "@/components/ui";
+import { batches as batchRows, medicines as medicineRows, sales } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { daysBetween, formatDate, formatDateTime, formatMoney, todayIn } from "@/lib/format";
-import { Batch, Medicine, Sale } from "@/models";
 import { Counter, type CounterMedicine } from "./counter";
 
 export const metadata: Metadata = { title: "Sell" };
@@ -16,31 +18,63 @@ export default async function SalesPage() {
   const today = todayIn(timezone);
 
   const [medicines, batches, recent] = await Promise.all([
-    Medicine.find({ pharmacyId }).sort({ name: 1 }).select("name genericName unit shelf").lean(),
+    db()
+      .select({
+        id: medicineRows.id,
+        name: medicineRows.name,
+        genericName: medicineRows.genericName,
+        unit: medicineRows.unit,
+        shelf: medicineRows.shelf,
+      })
+      .from(medicineRows)
+      .where(eq(medicineRows.pharmacyId, pharmacyId))
+      .orderBy(asc(medicineRows.name)),
     // cost price is deliberately not selected: this data goes to the browser
-    Batch.find({ pharmacyId, quantity: { $gt: 0 }, expiryDate: { $gte: today } })
-      .sort({ expiryDate: 1, createdAt: 1 })
-      .select("medicineId batchNo expiryDate quantity sellPrice")
-      .lean(),
-    Sale.find({ pharmacyId })
-      .sort({ createdAt: -1 })
-      .limit(15)
-      .select("billNo customerName totalAmount createdByName createdAt")
-      .lean(),
+    db()
+      .select({
+        id: batchRows.id,
+        medicineId: batchRows.medicineId,
+        batchNo: batchRows.batchNo,
+        expiryDate: batchRows.expiryDate,
+        quantity: batchRows.quantity,
+        sellPrice: batchRows.sellPrice,
+      })
+      .from(batchRows)
+      .where(
+        and(
+          eq(batchRows.pharmacyId, pharmacyId),
+          gt(batchRows.quantity, 0),
+          gte(batchRows.expiryDate, today),
+        ),
+      )
+      .orderBy(asc(batchRows.expiryDate), asc(batchRows.createdAt), asc(batchRows.id)),
+    db()
+      .select({
+        id: sales.id,
+        billNo: sales.billNo,
+        customerName: sales.customerName,
+        totalAmount: sales.totalAmount,
+        createdByName: sales.createdByName,
+        createdAt: sales.createdAt,
+      })
+      .from(sales)
+      .where(eq(sales.pharmacyId, pharmacyId))
+      .orderBy(desc(sales.createdAt))
+      .limit(15),
   ]);
 
-  const byMedicine = Map.groupBy(batches, (b) => String(b.medicineId));
+  const byMedicine = Map.groupBy(batches, (b) => b.medicineId);
   const counterMedicines: CounterMedicine[] = medicines.map((m) => {
-    const own = byMedicine.get(String(m._id)) ?? [];
+    const own = byMedicine.get(m.id) ?? [];
     return {
-      id: String(m._id),
+      id: m.id,
       name: m.name,
-      genericName: m.genericName,
+      genericName: m.genericName ?? undefined,
       unit: m.unit,
-      shelf: m.shelf,
+      shelf: m.shelf ?? undefined,
       available: own.reduce((n, b) => n + b.quantity, 0),
       batches: own.map((b) => ({
-        batchId: String(b._id),
+        batchId: b.id,
         batchNo: b.batchNo,
         expiry: formatDate(b.expiryDate),
         daysToExpiry: daysBetween(today, b.expiryDate),
@@ -93,9 +127,9 @@ export default async function SalesPage() {
             </thead>
             <tbody>
               {recent.map((s) => (
-                <tr key={String(s._id)}>
+                <tr key={s.id}>
                   <td>
-                    <Link href={`/sales/${s._id}`} className="link underline">
+                    <Link href={`/sales/${s.id}`} className="link underline">
                       #{s.billNo}
                     </Link>
                   </td>

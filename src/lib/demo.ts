@@ -2,12 +2,22 @@
  * Builds a throw-away pharmacy with realistic sample data.
  * Demo users get a random password, so nobody can log in to them later.
  */
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import bcrypt from "bcryptjs";
-import mongoose, { Types } from "mongoose";
+import { and, eq, lt } from "drizzle-orm";
+import {
+  batches as batchRows,
+  medicines as medicineRows,
+  pharmacies,
+  saleLines,
+  sales,
+  suppliers as supplierRows,
+  users,
+  type Role,
+} from "@/db/schema";
+import { db, inTransaction } from "@/lib/db";
 import { addDays, todayIn } from "@/lib/format";
 import { syncAlerts } from "@/services/alerts";
-import { allModels, Batch, Medicine, Pharmacy, Sale, Supplier, User, type IBatch, type Role } from "@/models";
 
 const SUPPLIERS = [
   { name: "Apex Distributors", contactPerson: "Ravi Sen", phone: "98300 00001", leadTimeDays: 3, returnWindowDays: 60 },
@@ -34,104 +44,114 @@ const HISTORY_DAYS = 30;
 
 /** Demo workspaces are disposable: remove the ones older than a day. */
 async function removeOldDemos() {
-  const old = await Pharmacy.find({ isDemo: true, createdAt: { $lt: addDays(new Date(), -1) } })
-    .select("_id")
-    .lean();
-  if (!old.length) return;
-  const ids = old.map((p) => p._id);
-  for (const model of allModels) {
-    if (model.modelName === "Pharmacy") continue;
-    await mongoose.connection.collection(model.collection.name).deleteMany({ pharmacyId: { $in: ids } });
-  }
-  await Pharmacy.deleteMany({ _id: { $in: ids }, isDemo: true });
+  // deleting a pharmacy takes everything it owns with it
+  await db()
+    .delete(pharmacies)
+    .where(and(eq(pharmacies.isDemo, true), lt(pharmacies.createdAt, addDays(new Date(), -1))));
 }
 
 export async function createDemoWorkspace(role: Role = "owner"): Promise<string> {
   await removeOldDemos();
   const now = new Date();
   const start = addDays(now, -HISTORY_DAYS);
-  const pharmacy = await Pharmacy.create({ name: "City Care Pharmacy (demo)", isDemo: true });
-  const pharmacyId = pharmacy._id;
-  const today = todayIn(pharmacy.timezone);
-
   const passwordHash = await bcrypt.hash(randomBytes(24).toString("hex"), 10);
   const tag = randomBytes(6).toString("hex");
-  const [owner, staff] = await User.create(
-    [
-      { pharmacyId, name: "Demo Owner", email: `owner-${tag}@demo.meditrack.test`, passwordHash, role: "owner" },
-      { pharmacyId, name: "Demo Staff", email: `staff-${tag}@demo.meditrack.test`, passwordHash, role: "staff" },
-    ],
-    { ordered: true },
-  );
 
-  const suppliers = await Supplier.insertMany(SUPPLIERS.map((s) => ({ ...s, pharmacyId })));
+  // all or nothing, so a failure cannot leave half a sample pharmacy behind
+  const { pharmacyId, userId } = await inTransaction(async (tx) => {
+    const [pharmacy] = await tx
+      .insert(pharmacies)
+      .values({ name: "City Care Pharmacy (demo)", isDemo: true })
+      .returning();
+    const pharmacyId = pharmacy.id;
+    const today = todayIn(pharmacy.timezone);
 
-  const medicines = [];
-  const batches: Omit<IBatch, "createdAt">[] = [];
-  const perDay: { medicine: number; rate: number; batch: number }[] = [];
-  for (const [i, row] of MEDICINES.entries()) {
-    const [name, genericName, form, unit, shelf, reorderLevel, rate, cost, price, lots] = row;
-    const medicine = { _id: new Types.ObjectId(), pharmacyId, name, genericName, form, unit, shelf, reorderLevel, createdAt: start };
-    medicines.push(medicine);
-    lots.forEach(([quantity, inDays, supplier], n) => {
-      batches.push({
-        _id: new Types.ObjectId(),
-        pharmacyId,
-        medicineId: medicine._id,
-        supplierId: suppliers[supplier]._id,
-        batchNo: `${name.slice(0, 3).toUpperCase()}${i + 1}0${n + 1}`,
-        expiryDate: addDays(today, inDays),
-        quantity,
-        costPrice: cost,
-        sellPrice: price,
+    const [owner, staff] = await tx
+      .insert(users)
+      .values([
+        { pharmacyId, name: "Demo Owner", email: `owner-${tag}@demo.meditrack.test`, passwordHash, role: "owner" },
+        { pharmacyId, name: "Demo Staff", email: `staff-${tag}@demo.meditrack.test`, passwordHash, role: "staff" },
+      ])
+      .returning();
+
+    const suppliers = await tx
+      .insert(supplierRows)
+      .values(SUPPLIERS.map((s) => ({ ...s, pharmacyId })))
+      .returning();
+
+    const medicines: (typeof medicineRows.$inferInsert & { id: string })[] = [];
+    const batches: (typeof batchRows.$inferInsert & { id: string })[] = [];
+    const perDay: { medicine: number; rate: number; batch: number }[] = [];
+    for (const [i, row] of MEDICINES.entries()) {
+      const [name, genericName, form, unit, shelf, reorderLevel, rate, cost, price, lots] = row;
+      const medicine = { id: randomUUID(), pharmacyId, name, genericName, form, unit, shelf, reorderLevel, createdAt: start };
+      medicines.push(medicine);
+      lots.forEach(([quantity, inDays, supplier], n) => {
+        batches.push({
+          id: randomUUID(),
+          pharmacyId,
+          medicineId: medicine.id,
+          supplierId: suppliers[supplier].id,
+          batchNo: `${name.slice(0, 3).toUpperCase()}${i + 1}0${n + 1}`,
+          expiryDate: addDays(today, inDays),
+          quantity,
+          costPrice: cost,
+          sellPrice: price,
+        });
       });
-    });
-    // history is recorded against the longest-dated batch
-    if (rate > 0) perDay.push({ medicine: i, rate, batch: batches.length - 1 });
-  }
-  await Medicine.insertMany(medicines);
-  await Batch.insertMany(batches);
-
-  const sales = [];
-  let billNo = 0;
-  for (let day = HISTORY_DAYS - 1; day >= 0; day--) {
-    const lines = [];
-    for (const { medicine, rate, batch } of perDay) {
-      // deterministic wobble; rates below 1 sell every few days
-      const d = HISTORY_DAYS - day;
-      const wobble = rate >= 1 ? 1 + (((d * 7 + medicine * 3) % 5) - 2) / 10 : 1;
-      const quantity = Math.floor(d * rate * wobble) - Math.floor((d - 1) * rate * wobble);
-      if (quantity <= 0) continue;
-      const b = batches[batch];
-      lines.push({
-        medicineId: b.medicineId,
-        batchId: b._id,
-        medicineName: medicines[medicine].name,
-        batchNo: b.batchNo,
-        expiryDate: b.expiryDate,
-        quantity,
-        costPrice: b.costPrice,
-        sellPrice: b.sellPrice,
-      });
+      // history is recorded against the longest-dated batch
+      if (rate > 0) perDay.push({ medicine: i, rate, batch: batches.length - 1 });
     }
-    if (!lines.length) continue;
-    const createdAt = addDays(now, -day);
-    sales.push({
-      pharmacyId,
-      billNo: ++billNo,
-      lines,
-      totalAmount: lines.reduce((n, l) => n + l.quantity * l.sellPrice, 0),
-      totalCost: lines.reduce((n, l) => n + l.quantity * l.costPrice, 0),
-      createdBy: staff._id,
-      createdByName: staff.name,
-      createdAt,
-      updatedAt: createdAt,
-    });
-  }
-  await Sale.insertMany(sales, { timestamps: false });
-  await Pharmacy.updateOne({ _id: pharmacyId }, { billSeq: billNo });
+    await tx.insert(medicineRows).values(medicines);
+    await tx.insert(batchRows).values(batches);
 
-  await syncAlerts(String(pharmacyId));
+    const bills: (typeof sales.$inferInsert)[] = [];
+    const billLines: (typeof saleLines.$inferInsert)[] = [];
+    let billNo = 0;
+    for (let day = HISTORY_DAYS - 1; day >= 0; day--) {
+      const saleId = randomUUID();
+      const lines: (typeof saleLines.$inferInsert)[] = [];
+      for (const { medicine, rate, batch } of perDay) {
+        // deterministic wobble; rates below 1 sell every few days
+        const d = HISTORY_DAYS - day;
+        const wobble = rate >= 1 ? 1 + (((d * 7 + medicine * 3) % 5) - 2) / 10 : 1;
+        const quantity = Math.floor(d * rate * wobble) - Math.floor((d - 1) * rate * wobble);
+        if (quantity <= 0) continue;
+        const b = batches[batch];
+        lines.push({
+          saleId,
+          pharmacyId,
+          lineNo: lines.length + 1,
+          medicineId: b.medicineId,
+          batchId: b.id,
+          medicineName: medicines[medicine].name,
+          batchNo: b.batchNo,
+          expiryDate: b.expiryDate,
+          quantity,
+          costPrice: b.costPrice,
+          sellPrice: b.sellPrice,
+        });
+      }
+      if (!lines.length) continue;
+      bills.push({
+        id: saleId,
+        pharmacyId,
+        billNo: ++billNo,
+        totalAmount: lines.reduce((n, l) => n + l.quantity * l.sellPrice, 0),
+        totalCost: lines.reduce((n, l) => n + l.quantity * l.costPrice, 0),
+        createdBy: staff.id,
+        createdByName: staff.name,
+        createdAt: addDays(now, -day),
+      });
+      billLines.push(...lines);
+    }
+    await tx.insert(sales).values(bills);
+    await tx.insert(saleLines).values(billLines);
+    await tx.update(pharmacies).set({ billSeq: billNo }).where(eq(pharmacies.id, pharmacyId));
 
-  return String(role === "staff" ? staff._id : owner._id);
+    return { pharmacyId, userId: role === "staff" ? staff.id : owner.id };
+  });
+
+  await syncAlerts(pharmacyId);
+  return userId;
 }

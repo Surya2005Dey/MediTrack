@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { and, asc, desc, eq, inArray } from "drizzle-orm";
 import {
   ArrowLeft,
   Package,
@@ -10,9 +11,18 @@ import {
   ShoppingCart,
 } from "lucide-react";
 import { EmptyState, PageHeader, SectionHeader, Stat } from "@/components/ui";
+import {
+  adjustments,
+  batches as batchRows,
+  medicines as medicineRows,
+  purchaseLines,
+  purchases as purchaseRows,
+  saleLines,
+  sales as saleRows,
+} from "@/db/schema";
 import { requireUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { formatDate, formatDateTime, todayIn, units } from "@/lib/format";
-import { Adjustment, Batch, Medicine, Purchase, Sale } from "@/models";
 
 export const metadata: Metadata = { title: "Batch recall" };
 
@@ -86,27 +96,58 @@ async function Trace({
   batchNo: string;
   timezone: string;
 }) {
-  const [batches, sales, purchases, removals] = await Promise.all([
-    Batch.find({ pharmacyId, batchNo }).select("medicineId batchNo expiryDate quantity").lean(),
-    Sale.find({ pharmacyId, "lines.batchNo": batchNo })
-      .sort({ createdAt: -1 })
-      .select(
-        "billNo customerName createdByName createdAt lines.batchNo lines.medicineName lines.quantity",
-      )
-      .lean(),
-    Purchase.find({ pharmacyId, "lines.batchNo": batchNo })
-      .sort({ createdAt: -1 })
-      .select(
-        "supplierName invoiceNo createdAt lines.batchNo lines.medicineName lines.quantity",
-      )
-      .lean(),
-    Adjustment.find({ pharmacyId, batchNo })
-      .sort({ createdAt: -1 })
-      .select("medicineName reason quantity createdByName createdAt")
-      .lean(),
+  const [batches, soldLines, receivedLines, removals] = await Promise.all([
+    db()
+      .select({
+        id: batchRows.id,
+        medicineId: batchRows.medicineId,
+        expiryDate: batchRows.expiryDate,
+        quantity: batchRows.quantity,
+      })
+      .from(batchRows)
+      .where(and(eq(batchRows.pharmacyId, pharmacyId), eq(batchRows.batchNo, batchNo))),
+    db()
+      .select({
+        id: saleRows.id,
+        billNo: saleRows.billNo,
+        customerName: saleRows.customerName,
+        createdByName: saleRows.createdByName,
+        createdAt: saleRows.createdAt,
+        medicineName: saleLines.medicineName,
+        quantity: saleLines.quantity,
+      })
+      .from(saleLines)
+      .innerJoin(saleRows, eq(saleRows.id, saleLines.saleId))
+      .where(and(eq(saleLines.pharmacyId, pharmacyId), eq(saleLines.batchNo, batchNo)))
+      .orderBy(desc(saleRows.createdAt), asc(saleLines.lineNo)),
+    db()
+      .select({
+        id: purchaseRows.id,
+        supplierName: purchaseRows.supplierName,
+        invoiceNo: purchaseRows.invoiceNo,
+        createdAt: purchaseRows.createdAt,
+        medicineName: purchaseLines.medicineName,
+        quantity: purchaseLines.quantity,
+      })
+      .from(purchaseLines)
+      .innerJoin(purchaseRows, eq(purchaseRows.id, purchaseLines.purchaseId))
+      .where(and(eq(purchaseLines.pharmacyId, pharmacyId), eq(purchaseLines.batchNo, batchNo)))
+      .orderBy(desc(purchaseRows.createdAt), asc(purchaseLines.lineNo)),
+    db()
+      .select({
+        id: adjustments.id,
+        medicineName: adjustments.medicineName,
+        reason: adjustments.reason,
+        quantity: adjustments.quantity,
+        createdByName: adjustments.createdByName,
+        createdAt: adjustments.createdAt,
+      })
+      .from(adjustments)
+      .where(and(eq(adjustments.pharmacyId, pharmacyId), eq(adjustments.batchNo, batchNo)))
+      .orderBy(desc(adjustments.createdAt)),
   ]);
 
-  if (!batches.length && !sales.length) {
+  if (!batches.length && !soldLines.length) {
     return (
       <EmptyState title={`No batch “${batchNo}” found`} icon={<SearchX />}>
         Check the number printed on the pack.
@@ -114,23 +155,34 @@ async function Trace({
     );
   }
 
-  const medicines = await Medicine.find({
-    pharmacyId,
-    _id: { $in: batches.map((b) => b.medicineId) },
-  })
-    .select("name unit shelf")
-    .lean();
-  const medicineById = new Map(medicines.map((m) => [String(m._id), m]));
+  const medicines = batches.length
+    ? await db()
+        .select({
+          id: medicineRows.id,
+          name: medicineRows.name,
+          unit: medicineRows.unit,
+          shelf: medicineRows.shelf,
+        })
+        .from(medicineRows)
+        .where(
+          and(
+            eq(medicineRows.pharmacyId, pharmacyId),
+            inArray(medicineRows.id, batches.map((b) => b.medicineId)),
+          ),
+        )
+    : [];
+  const medicineById = new Map(medicines.map((m) => [m.id, m]));
   const today = todayIn(timezone);
 
-  const bills = sales.map((s) => {
-    const lines = s.lines.filter((l) => l.batchNo === batchNo);
-    return {
-      ...s,
+  // one row per bill or delivery, however many of its lines came from this batch
+  const perRecord = <T extends { id: string; medicineName: string; quantity: number }>(rows: T[]) =>
+    [...Map.groupBy(rows, (r) => r.id).values()].map((lines) => ({
+      ...lines[0],
       medicines: [...new Set(lines.map((l) => l.medicineName))].join(", "),
       units: lines.reduce((n, l) => n + l.quantity, 0),
-    };
-  });
+    }));
+  const bills = perRecord(soldLines);
+  const purchases = perRecord(receivedLines);
   const remaining = batches.reduce((n, b) => n + b.quantity, 0);
   const sold = bills.reduce((n, b) => n + b.units, 0);
 
@@ -163,9 +215,9 @@ async function Trace({
               </thead>
               <tbody>
                 {batches.map((b) => {
-                  const medicine = medicineById.get(String(b.medicineId));
+                  const medicine = medicineById.get(b.medicineId);
                   return (
-                    <tr key={String(b._id)}>
+                    <tr key={b.id}>
                       <td className="font-medium">{medicine?.name ?? "Unknown"}</td>
                       <td>{medicine?.shelf ?? "-"}</td>
                       <td className="whitespace-nowrap">
@@ -203,9 +255,9 @@ async function Trace({
               </thead>
               <tbody>
                 {bills.map((s) => (
-                  <tr key={String(s._id)}>
+                  <tr key={s.id}>
                     <td>
-                      <Link href={`/sales/${s._id}`} className="link underline">
+                      <Link href={`/sales/${s.id}`} className="link underline">
                         #{s.billNo}
                       </Link>
                     </td>
@@ -236,22 +288,19 @@ async function Trace({
                 </tr>
               </thead>
               <tbody>
-                {purchases.map((p) => {
-                  const lines = p.lines.filter((l) => l.batchNo === batchNo);
-                  return (
-                    <tr key={String(p._id)}>
-                      <td className="whitespace-nowrap">{formatDateTime(p.createdAt, timezone)}</td>
-                      <td>
-                        Received from {p.supplierName ?? "unnamed supplier"}
-                        {p.invoiceNo ? `, invoice ${p.invoiceNo}` : ""}
-                      </td>
-                      <td>{[...new Set(lines.map((l) => l.medicineName))].join(", ")}</td>
-                      <td className="num">{lines.reduce((n, l) => n + l.quantity, 0)}</td>
-                    </tr>
-                  );
-                })}
+                {purchases.map((p) => (
+                  <tr key={p.id}>
+                    <td className="whitespace-nowrap">{formatDateTime(p.createdAt, timezone)}</td>
+                    <td>
+                      Received from {p.supplierName ?? "unnamed supplier"}
+                      {p.invoiceNo ? `, invoice ${p.invoiceNo}` : ""}
+                    </td>
+                    <td>{p.medicines}</td>
+                    <td className="num">{p.units}</td>
+                  </tr>
+                ))}
                 {removals.map((a) => (
-                  <tr key={String(a._id)}>
+                  <tr key={a.id}>
                     <td className="whitespace-nowrap">{formatDateTime(a.createdAt, timezone)}</td>
                     <td>
                       {REASONS[a.reason]} by {a.createdByName}

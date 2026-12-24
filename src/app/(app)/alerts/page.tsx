@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
+import { and, asc, desc, eq } from "drizzle-orm";
 import {
   Bell,
   CalendarClock,
@@ -13,9 +14,10 @@ import {
 } from "lucide-react";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { EmptyState, PageHeader } from "@/components/ui";
+import { notifications, type NotificationType } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { formatDateTime } from "@/lib/format";
-import { Notification, type NotificationType } from "@/models";
 import { checkNow, markAllRead, markRead } from "./actions";
 
 export const metadata: Metadata = { title: "Alerts" };
@@ -37,11 +39,16 @@ const TYPES: Record<
 
 export default async function AlertsPage() {
   const user = await requireUser();
-  const filter = { pharmacyId: user.pharmacyId };
+  const own = eq(notifications.pharmacyId, user.pharmacyId);
   const [alerts, unread] = await Promise.all([
     // unread first, then newest
-    Notification.find(filter).sort({ read: 1, createdAt: -1 }).limit(200).lean(),
-    Notification.countDocuments({ ...filter, read: false }),
+    db()
+      .select()
+      .from(notifications)
+      .where(own)
+      .orderBy(asc(notifications.read), desc(notifications.createdAt))
+      .limit(200),
+    db().$count(notifications, and(own, eq(notifications.read, false))),
   ]);
 
   return (
@@ -79,7 +86,7 @@ export default async function AlertsPage() {
             const type = TYPES[a.type];
             return (
               <li
-                key={String(a._id)}
+                key={a.id}
                 className={`flex gap-3 rounded-2xl border border-l-4 p-4 ${
                   a.read
                     ? "border-slate-200 bg-white/50"
@@ -123,7 +130,7 @@ export default async function AlertsPage() {
                     )}
                     {!a.read && (
                       <form action={markRead}>
-                        <input type="hidden" name="id" value={String(a._id)} />
+                        <input type="hidden" name="id" value={a.id} />
                         <SubmitButton className="btn-ghost min-h-10">Mark read</SubmitButton>
                       </form>
                     )}

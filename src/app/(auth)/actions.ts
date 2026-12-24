@@ -1,17 +1,18 @@
 "use server";
 
 import bcrypt from "bcryptjs";
+import { eq } from "drizzle-orm";
 import { redirect } from "next/navigation";
 import { after } from "next/server";
 import { z } from "zod";
+import { pharmacies, users } from "@/db/schema";
 import { createSession, destroySession } from "@/lib/auth";
 import { clientIp } from "@/lib/client-ip";
-import { connectDb } from "@/lib/db";
+import { db, inTransaction } from "@/lib/db";
 import { createDemoWorkspace } from "@/lib/demo";
-import { AppError, toActionError, type ActionState } from "@/lib/errors";
+import { AppError, reason, toActionError, type ActionState } from "@/lib/errors";
 import { newPassword } from "@/lib/password";
 import { clearAttempts, takeAttempt, throttleKey, withinLimits, type Limit } from "@/lib/throttle";
-import { Pharmacy, User } from "@/models";
 import {
   redeemResetToken,
   RESET_MINUTES,
@@ -42,32 +43,28 @@ function isTimeZone(value: string) {
 export async function register(_: ActionState, formData: FormData): Promise<ActionState> {
   try {
     const data = registerSchema.parse(Object.fromEntries(formData));
-    await connectDb();
     const email = data.email.toLowerCase();
     const ip = await clientIp();
     if (!(await takeAttempt(throttleKey("register", ip ?? ""), ip ? 5 : 30, HOUR_MS)))
       throw new AppError("Too many new workspaces from here. Try again in an hour.");
-    if (await User.exists({ email })) throw new AppError("This email is already registered.");
+    const [taken] = await db().select({ id: users.id }).from(users).where(eq(users.email, email));
+    if (taken) throw new AppError("This email is already registered.");
 
     const timezone = isTimeZone(data.timezone) ? data.timezone : "Asia/Kolkata";
-    const pharmacy = await Pharmacy.create({
-      name: data.pharmacyName,
-      currency: data.currency,
-      timezone,
+    const passwordHash = await bcrypt.hash(data.password, 12);
+    // both or neither: a failure must not leave a pharmacy that nobody can open
+    const userId = await inTransaction(async (tx) => {
+      const [pharmacy] = await tx
+        .insert(pharmacies)
+        .values({ name: data.pharmacyName, currency: data.currency, timezone })
+        .returning({ id: pharmacies.id });
+      const [user] = await tx
+        .insert(users)
+        .values({ pharmacyId: pharmacy.id, name: data.name, email, passwordHash, role: "owner" })
+        .returning({ id: users.id });
+      return user.id;
     });
-    try {
-      const user = await User.create({
-        pharmacyId: pharmacy._id,
-        name: data.name,
-        email,
-        passwordHash: await bcrypt.hash(data.password, 12),
-        role: "owner",
-      });
-      await createSession(String(user._id));
-    } catch (err) {
-      await pharmacy.deleteOne();
-      throw err;
-    }
+    await createSession(userId);
   } catch (err) {
     return toActionError(err);
   }
@@ -106,7 +103,7 @@ export async function login(_: ActionState, formData: FormData): Promise<ActionS
     if (!(await withinLimits(limits, WINDOW_MS)))
       throw new AppError("Too many attempts. Try again in 15 minutes.");
 
-    const user = await User.findOne({ email }).lean();
+    const [user] = await db().select().from(users).where(eq(users.email, email));
     const hash = user?.active
       ? user.passwordHash
       : await (decoy ??= bcrypt.hash("no such account", 12));
@@ -114,7 +111,7 @@ export async function login(_: ActionState, formData: FormData): Promise<ActionS
     if (!user?.active || !matches) throw new AppError("Wrong email or password.");
     // the address-wide count stays: one good password must not buy more guesses at others
     for (const [key] of ip ? limits.slice(1) : limits) await clearAttempts(key);
-    await createSession(String(user._id), user.sessionVersion ?? 0);
+    await createSession(user.id, user.sessionVersion);
   } catch (err) {
     return toActionError(err);
   }
@@ -130,7 +127,6 @@ export async function startDemo(_: ActionState, formData: FormData): Promise<Act
     if (ip) limits.unshift([throttleKey("demo", ip), 10]);
     if (!(await withinLimits(limits, HOUR_MS)))
       throw new AppError("The demo is busy. Try again in an hour.");
-    await connectDb();
     const role = formData.get("role") === "staff" ? "staff" : "owner";
     await createSession(await createDemoWorkspace(role));
   } catch (err) {
@@ -166,7 +162,7 @@ export async function requestPasswordReset(
       throw new AppError("Too many requests for this email. Try again in an hour.");
 
     // sent after the reply, so the wait is the same whether or not the account exists
-    after(() => sendResetLink(email).catch((err) => console.error("Reset link failed:", err)));
+    after(() => sendResetLink(email).catch((err) => console.error("Reset link failed:", reason(err))));
 
     const sent = `If that email has an account, a reset link is on its way. It works for ${RESET_MINUTES} minutes.`;
     return {

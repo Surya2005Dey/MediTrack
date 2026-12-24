@@ -2,9 +2,11 @@ import "server-only";
 import { cache } from "react";
 import { cookies } from "next/headers";
 import { redirect } from "next/navigation";
+import { eq } from "drizzle-orm";
 import { jwtVerify, SignJWT } from "jose";
-import { connectDb } from "@/lib/db";
-import { Pharmacy, User, type Role } from "@/models";
+import { pharmacies, users, type Role } from "@/db/schema";
+import { db } from "@/lib/db";
+import { isId } from "@/lib/ids";
 
 const COOKIE = "mt_session";
 const MAX_AGE = 60 * 60 * 24 * 7;
@@ -61,23 +63,25 @@ export const getCurrentUser = cache(async (): Promise<CurrentUser | null> => {
   let version: unknown;
   try {
     const { payload } = await jwtVerify(token, secret(), { algorithms: ["HS256"] });
-    if (!payload.sub) return null;
+    if (!isId(payload.sub)) return null;
     userId = payload.sub;
     version = payload.v;
   } catch {
     return null;
   }
 
-  await connectDb();
   // re-read on every request so a disabled staff account loses access immediately
-  const user = await User.findById(userId).lean();
-  if (!user || !user.active || version !== (user.sessionVersion ?? 0)) return null;
-  const pharmacy = await Pharmacy.findById(user.pharmacyId).lean();
-  if (!pharmacy) return null;
+  const [found] = await db()
+    .select({ user: users, pharmacy: pharmacies })
+    .from(users)
+    .innerJoin(pharmacies, eq(pharmacies.id, users.pharmacyId))
+    .where(eq(users.id, userId));
+  if (!found || !found.user.active || version !== found.user.sessionVersion) return null;
+  const { user, pharmacy } = found;
 
   return {
-    userId: String(user._id),
-    pharmacyId: String(user.pharmacyId),
+    userId: user.id,
+    pharmacyId: user.pharmacyId,
     name: user.name,
     email: user.email,
     role: user.role,

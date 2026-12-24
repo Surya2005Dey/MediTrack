@@ -1,9 +1,10 @@
 import { createHash, randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
-import { connectDb } from "@/lib/db";
+import { and, eq, gt, sql } from "drizzle-orm";
+import { pharmacies, users } from "@/db/schema";
+import { db } from "@/lib/db";
 import { mailEnabled, sendMail } from "@/lib/mail";
 import { throttleKey, withinLimits } from "@/lib/throttle";
-import { Pharmacy, User } from "@/models";
 
 export const RESET_MINUTES = 30;
 
@@ -32,17 +33,22 @@ export function resetMode(): "email" | "console" | "off" {
 
 /** Does nothing for unknown, disabled and demo accounts. The caller must not reveal which. */
 export async function sendResetLink(email: string) {
-  await connectDb();
-  const user = await User.findOne({ email, active: true }).lean();
+  const [user] = await db()
+    .select()
+    .from(users)
+    .where(and(eq(users.email, email), eq(users.active, true)));
   if (!user) return;
-  const pharmacy = await Pharmacy.findById(user.pharmacyId).select("isDemo").lean();
+  const [pharmacy] = await db()
+    .select({ isDemo: pharmacies.isDemo })
+    .from(pharmacies)
+    .where(eq(pharmacies.id, user.pharmacyId));
   if (!pharmacy || pharmacy.isDemo) return;
 
   // Keeps one inbox, and the mail service's daily allowance, from being used up. Checked before
   // the token is replaced, so a link that already arrived keeps working.
   const allowed = await withinLimits(
     [
-      [throttleKey("reset-mail", String(user._id)), 5],
+      [throttleKey("reset-mail", user.id), 5],
       [throttleKey("reset-mail"), 80],
     ],
     24 * 60 * 60_000,
@@ -53,13 +59,13 @@ export async function sendResetLink(email: string) {
   }
 
   const token = randomBytes(32).toString("base64url");
-  await User.updateOne(
-    { _id: user._id },
-    {
+  await db()
+    .update(users)
+    .set({
       resetTokenHash: hashToken(token),
       resetExpires: new Date(Date.now() + RESET_MINUTES * 60_000),
-    },
-  );
+    })
+    .where(eq(users.id, user.id));
   const link = `${appUrl()}/reset-password?token=${token}`;
 
   if (resetMode() === "console") {
@@ -80,15 +86,16 @@ export async function sendResetLink(email: string) {
   });
 }
 
-const openRequest = (token: string) => ({
-  resetTokenHash: hashToken(token),
-  resetExpires: { $gt: new Date() },
-  active: true,
-});
+const openRequest = (token: string) =>
+  and(
+    eq(users.resetTokenHash, hashToken(token)),
+    gt(users.resetExpires, new Date()),
+    eq(users.active, true),
+  );
 
 export async function isResetTokenValid(token: string) {
-  await connectDb();
-  return Boolean(await User.exists(openRequest(token)));
+  const found = await db().select({ id: users.id }).from(users).where(openRequest(token));
+  return found.length > 0;
 }
 
 /** Sets the new password and ends every session. Returns the email, or null for a dead link. */
@@ -96,10 +103,15 @@ export async function redeemResetToken(token: string, password: string): Promise
   if (!(await isResetTokenValid(token))) return null;
   const passwordHash = await bcrypt.hash(password, 12);
   // matching on the token again makes the link work only once, even if sent twice together
-  const user = await User.findOneAndUpdate(openRequest(token), {
-    $set: { passwordHash },
-    $inc: { sessionVersion: 1 },
-    $unset: { resetTokenHash: 1, resetExpires: 1 },
-  }).lean();
+  const [user] = await db()
+    .update(users)
+    .set({
+      passwordHash,
+      sessionVersion: sql`${users.sessionVersion} + 1`,
+      resetTokenHash: null,
+      resetExpires: null,
+    })
+    .where(openRequest(token))
+    .returning({ email: users.email });
   return user?.email ?? null;
 }

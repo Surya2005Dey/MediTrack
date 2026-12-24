@@ -5,6 +5,9 @@ expiry dates and supplier return windows to show how much money is about to be l
 about it today. The idea and architecture are in [docs/PLAN.md](docs/PLAN.md), and the
 look and shared UI pieces in [docs/DESIGN.md](docs/DESIGN.md).
 
+Built with Next.js, TypeScript and PostgreSQL (hosted on [Neon](https://neon.com) when online),
+using Drizzle for queries and migrations.
+
 ## What is in it
 
 - Separate workspace per pharmacy, with **owner** and **staff** roles
@@ -17,7 +20,8 @@ look and shared UI pieces in [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Run it on your computer
 
-You need Node.js 22 or newer and MongoDB installed (the `mongod` program).
+You need Node.js 22.9 or newer. A local PostgreSQL server comes with the libraries, so there is
+nothing else to install.
 
 1. Install the libraries:
 
@@ -39,8 +43,9 @@ You need Node.js 22 or newer and MongoDB installed (the `mongod` program).
    npm run db
    ```
 
-   It runs a one-node replica set on port 27018 and keeps its data in `.mongo-data/`. An installed
-   MongoDB service on the usual port is not touched. If `mongod` is not found, set `MONGOD_PATH`.
+   It listens only on your computer, on port 54329, keeps its data in `.pg-data/` and creates the
+   tables. To use a Neon database instead, skip this step and set `DATABASE_URL` in `.env.local`
+   (see [docs/DEPLOY.md](docs/DEPLOY.md), step 1).
 
 4. Start the app in a second terminal:
 
@@ -52,7 +57,8 @@ You need Node.js 22 or newer and MongoDB installed (the `mongod` program).
 
 ## Tests and checks
 
-The integration tests use the local database, so keep `npm run db` running.
+The integration tests use the local database `meditrack_test`, so keep `npm run db` running. They
+empty that database, and refuse to run against one whose name does not end in `_test`.
 
 ```bash
 npm test
@@ -60,11 +66,27 @@ npm run typecheck
 npm run lint
 ```
 
+## The database
+
+The tables are defined in [src/db/schema.ts](src/db/schema.ts). The database itself enforces the
+important rules: no batch below zero, no two medicines with the same name in one pharmacy, and no
+record pointing into another pharmacy.
+
+After changing the schema, write the migration and apply it:
+
+```bash
+npm run db:generate
+npm run db:migrate
+```
+
+`npm run db` also applies new migrations to the local databases when it starts.
+
 ## Environment variables
 
 | Name | Needed | Purpose |
 |---|---|---|
-| `MONGODB_URI` | in production | Must point to a replica set (MongoDB Atlas clusters are) |
+| `DATABASE_URL` | in production | PostgreSQL. On Neon, the **pooled** connection string |
+| `DATABASE_URL_UNPOOLED` | for migrations on Neon | The direct connection string |
 | `AUTH_SECRET` | yes | Signs the login cookie, 32+ characters |
 | `CRON_SECRET` | for the daily job | Protects `/api/cron/daily` |
 | `ENABLE_DEMO` | no | `true` shows the one-click demo |
@@ -76,7 +98,7 @@ says that reset is not set up.
 
 ## Deploy
 
-Follow [docs/DEPLOY.md](docs/DEPLOY.md). In short: a MongoDB Atlas database, a Node.js host such as
+Follow [docs/DEPLOY.md](docs/DEPLOY.md). In short: a Neon database, a Node.js host such as
 Vercel, the settings above with new secrets, and backups. `/api/health` tells you whether the live
 site can reach its database.
 

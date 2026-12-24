@@ -1,9 +1,17 @@
+import { randomUUID } from "node:crypto";
+import { withPurchaseLines, withSaleLines } from "@/db/lines";
+import { getInsights } from "@/services/insights";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { and, eq, lt } from "drizzle-orm";
+import { adjustments, batches, medicines, purchases } from "@/db/schema";
+import { db } from "@/lib/db";
 import { AppError } from "@/lib/errors";
-import { Adjustment, Batch, Purchase } from "@/models";
 import { adjustStock, createSale, receiveStock } from "@/services/stock";
 import {
+  adjustmentsOf,
+  batchesOf,
   batchId,
+  count,
   line,
   makeMedicine,
   makePharmacy,
@@ -118,6 +126,40 @@ describe("createSale: concurrency", () => {
     expect(new Set(sales.map((s) => s.billNo)).size).toBe(10);
   });
 
+  it("two counters selling at the same moment both succeed when there is enough", async () => {
+    const { ctx, med } = await fixture();
+    await stockUp(ctx, line(med, "A", 30, 4), line(med, "B", 60, 6));
+
+    // the second waits for the first, then takes what is really left
+    const results = await Promise.allSettled(
+      Array.from({ length: 2 }, () => createSale(ctx, { lines: [{ medicineId: med, quantity: 4 }] })),
+    );
+
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    expect(await quantities(ctx)).toEqual({ A: 0, B: 2 });
+  });
+
+  it("sales and deliveries of the same medicines at once do not fail each other", async () => {
+    const { ctx, med } = await fixture();
+    const other = await makeMedicine(ctx, "Cetirizine");
+    await stockUp(ctx, line(med, "P1", 100, 50), line(other, "C1", 100, 50));
+    const both = [
+      { medicineId: other, quantity: 1 },
+      { medicineId: med, quantity: 1 },
+    ];
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 16 }, (_, i) =>
+        i % 2
+          ? createSale(ctx, { lines: both })
+          : stockUp(ctx, line(med, "P1", 100, 1), line(other, "C1", 100, 1)),
+      ),
+    );
+
+    expect(results.filter((r) => r.status === "rejected").map((r) => String(r.reason))).toEqual([]);
+    expect(await quantities(ctx)).toEqual({ P1: 50, C1: 50 });
+  });
+
   it("multi-unit sales spanning batches never oversell", async () => {
     const { ctx, med } = await fixture();
     await stockUp(ctx, line(med, "A", 30, 4), line(med, "B", 60, 6));
@@ -131,7 +173,9 @@ describe("createSale: concurrency", () => {
     const sales = await salesOf(ctx);
     const sold = sales.flatMap((s) => s.lines).reduce((n, l) => n + l.quantity, 0);
     expect(sold).toBe(9);
-    expect(await Batch.countDocuments({ pharmacyId: ctx.pharmacyId, quantity: { $lt: 0 } })).toBe(0);
+    expect(
+      await count(batches, and(eq(batches.pharmacyId, ctx.pharmacyId), lt(batches.quantity, 0))),
+    ).toBe(0);
   });
 
   it("opposite line order does not deadlock or oversell", async () => {
@@ -156,7 +200,7 @@ describe("receiveStock", () => {
     await stockUp(ctx, line(med, "ab12", 100, 10));
     await stockUp(ctx, line(med, "AB12", 100, 5));
     expect(await quantities(ctx)).toEqual({ AB12: 15 });
-    expect(await Purchase.countDocuments({ pharmacyId: ctx.pharmacyId })).toBe(2);
+    expect(await count(purchases, eq(purchases.pharmacyId, ctx.pharmacyId))).toBe(2);
   });
 
   it("refuses a different expiry for the same batch and rolls back the whole invoice", async () => {
@@ -168,7 +212,7 @@ describe("receiveStock", () => {
     ).rejects.toThrow(/different expiry date/);
 
     expect(await quantities(ctx)).toEqual({ AB12: 10 });
-    expect(await Purchase.countDocuments({ pharmacyId: ctx.pharmacyId })).toBe(1);
+    expect(await count(purchases, eq(purchases.pharmacyId, ctx.pharmacyId))).toBe(1);
   });
 
   it("handles two people receiving the same new batch at once", async () => {
@@ -178,6 +222,16 @@ describe("receiveStock", () => {
     );
     expect(results.filter((r) => r.status === "rejected").map((r) => String(r.reason))).toEqual([]);
     expect(await quantities(ctx)).toEqual({ SAME: 40 });
+  });
+});
+
+describe("database rules", () => {
+  it("will not delete a medicine that stock still points at", async () => {
+    const { ctx, med } = await fixture();
+    await stockUp(ctx, line(med, "P1", 100, 1));
+    await expect(db().delete(medicines).where(eq(medicines.id, med))).rejects.toMatchObject({
+      cause: { code: "23503" },
+    });
   });
 });
 
@@ -196,9 +250,9 @@ describe("receiveStock: safety", () => {
     await receiveStock(ctx, { supplierId: first, lines: [base] });
     await receiveStock(ctx, { supplierId: second, lines: [{ ...base, quantity: 30, costPrice: 200 }] });
 
-    const batch = await Batch.findOne({ pharmacyId: ctx.pharmacyId, batchNo: "MIX" }).lean();
-    expect(batch).toMatchObject({ quantity: 40, costPrice: 175 });
-    expect(String(batch!.supplierId)).toBe(first);
+    const [batch] = await batchesOf(ctx);
+    expect(batch).toMatchObject({ batchNo: "MIX", quantity: 40, costPrice: 175 });
+    expect(batch.supplierId).toBe(first);
   });
 });
 
@@ -210,7 +264,7 @@ describe("adjustStock", () => {
     await adjustStock(ctx, { batchId: await batchId(ctx, "OLD"), quantity: 8, reason: "expired" });
 
     expect(await quantities(ctx)).toEqual({ OLD: 12 });
-    const [adj] = await Adjustment.find({ pharmacyId: ctx.pharmacyId }).lean();
+    const [adj] = await adjustmentsOf(ctx);
     expect(adj).toMatchObject({ reason: "expired", quantity: 8, value: 800, batchNo: "OLD" });
   });
 
@@ -221,7 +275,7 @@ describe("adjustStock", () => {
       adjustStock(ctx, { batchId: await batchId(ctx, "P1"), quantity: 6, reason: "damaged" }),
     ).rejects.toThrow(/Only 5 units/);
     expect(await quantities(ctx)).toEqual({ P1: 5 });
-    expect(await Adjustment.countDocuments({ pharmacyId: ctx.pharmacyId })).toBe(0);
+    expect(await count(adjustments, eq(adjustments.pharmacyId, ctx.pharmacyId))).toBe(0);
   });
 
   it("concurrent adjustments and sales cannot use the same units", async () => {
@@ -236,5 +290,25 @@ describe("adjustStock", () => {
 
     expect(results.filter((r) => r.status === "fulfilled")).toHaveLength(2);
     expect(await quantities(ctx)).toEqual({ P1: 1 });
+  });
+});
+
+describe("large shops and tied dates", () => {
+  it("adds lines to more bills than one statement has room to list", async () => {
+    const many = Array.from({ length: 70_000 }, () => ({ id: randomUUID() }));
+    expect(await withSaleLines(randomUUID(), many)).toHaveLength(70_000);
+    expect(await withPurchaseLines(randomUUID(), many)).toHaveLength(70_000);
+  });
+
+  it("forecasts batches with the same expiry in the order they are sold", async () => {
+    const ctx = await makePharmacy("Tied dates");
+    const med = await makeMedicine(ctx, "Tiedmed");
+    await stockUp(ctx, line(med, "OLDER", 100, 10));
+    await stockUp(ctx, line(med, "NEWER", 100, 10));
+    // selling rewrites the older row, which must not move it behind the newer one
+    await createSale(ctx, { lines: [{ medicineId: med, quantity: 1 }] });
+
+    const insight = (await getInsights(ctx.pharmacyId)).medicines[0];
+    expect(insight.batches.map((b) => b.batchNo)).toEqual(["OLDER", "NEWER"]);
   });
 });

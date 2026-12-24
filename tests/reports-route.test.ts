@@ -2,7 +2,9 @@
 import "./next-runtime";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { GET } from "@/app/api/reports/[type]/route";
-import { Sale, User } from "@/models";
+import { eq, sql } from "drizzle-orm";
+import { sales, users } from "@/db/schema";
+import { db } from "@/lib/db";
 import { REPORTS, type ReportType } from "@/services/reports";
 import { adjustStock, createSale, receiveStock } from "@/services/stock";
 import { makeTenant, signInAs, signOut, type Tenant } from "./app-helpers";
@@ -110,10 +112,11 @@ describe("who may download", () => {
     const other = await makeTenant("Cut");
     await signInAs(other.owner);
     expect((await get("stock")).status).toBe(200);
-    await User.updateOne({ _id: other.owner.id }, { $inc: { sessionVersion: 1 } });
+    const own = eq(users.id, other.owner.id);
+    await db().update(users).set({ sessionVersion: sql`${users.sessionVersion} + 1` }).where(own);
     expect((await get("stock")).status).toBe(401);
     await signInAs(other.owner);
-    await User.updateOne({ _id: other.owner.id }, { active: false });
+    await db().update(users).set({ active: false }).where(own);
     expect((await get("stock")).status).toBe(401);
   });
 });
@@ -261,8 +264,7 @@ describe("date range", () => {
     ];
     for (const at of times) {
       const { saleId } = await createSale(tenant, { lines: [{ medicineId: med, quantity: 1 }] });
-      const sale = await Sale.findById(saleId).lean();
-      await Sale.collection.updateOne({ _id: sale!._id }, { $set: { createdAt: new Date(at) } });
+      await db().update(sales).set({ createdAt: new Date(at) }).where(eq(sales.id, saleId));
     }
     await signInAs(tenant.owner);
     const rows = await csv("sales", { from: "2025-01-10", to: "2025-01-10" });

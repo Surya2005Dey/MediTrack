@@ -14,7 +14,9 @@ import { sellAction } from "@/app/(app)/sales/actions";
 import { updateSettings } from "@/app/(app)/settings/actions";
 import { saveSupplier } from "@/app/(app)/suppliers/actions";
 import { addMember, resetMemberPassword, setMemberActive } from "@/app/(app)/team/actions";
-import { Notification, User } from "@/models";
+import { eq } from "drizzle-orm";
+import { notifications, users } from "@/db/schema";
+import { db } from "@/lib/db";
 import {
   form,
   makeTenant,
@@ -54,17 +56,11 @@ beforeAll(async () => {
   supplier = await makeSupplier(tenant, "Supplier One");
   await stockUp(tenant, line(med, "P1", 100, 10));
   batch = await batchId(tenant, "P1");
-  notification = String(
-    (
-      await Notification.create({
-        pharmacyId: tenant.pharmacyId,
-        key: "k",
-        type: "low_stock",
-        title: "t",
-        body: "b",
-      })
-    )._id,
-  );
+  const [alert] = await db()
+    .insert(notifications)
+    .values({ pharmacyId: tenant.pharmacyId, key: "k", type: "low_stock", title: "t", body: "b" })
+    .returning();
+  notification = alert.id;
   otherOwner = (await makeUser(tenant.pharmacyId, "owner", "Second Owner")).id;
 });
 afterAll(teardownDb);
@@ -167,7 +163,7 @@ describe("disabled accounts are sent to the sign-in page", () => {
   it.each([...ownerOnly, ...anySignedIn])("%s", async (_name, call) => {
     const gone = await makeUser(tenant.pharmacyId, "owner", "Gone");
     await signInAs(gone);
-    await User.updateOne({ _id: gone.id }, { active: false });
+    await db().update(users).set({ active: false }).where(eq(users.id, gone.id));
     const before = await snapshot();
     expect(await redirectOf(call())).toBe("/login");
     expect(await snapshot()).toBe(before);

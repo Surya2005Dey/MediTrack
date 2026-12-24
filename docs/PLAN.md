@@ -52,15 +52,16 @@ MediTrack combines **sales speed + batch expiry + supplier return window**:
 ## Architecture
 
 - **Next.js 16** (App Router, Server Components, Server Actions), TypeScript, Tailwind 4
-- **MongoDB** with Mongoose. Sales and purchases use transactions, so the database must be a replica set
-  (MongoDB Atlas is one; locally `npm run db` starts one on port 27018)
+- **PostgreSQL** (Neon online) with Drizzle. Sales and purchases use transactions and row locks, and the
+  database enforces stock limits and pharmacy boundaries (locally `npm run db` starts it on port 54329)
 - **Auth**: bcrypt password hashes, signed JWT in an httpOnly cookie, user re-checked on every request
 - **Recharts** for charts, **jsPDF** for PDF, hand-written CSV
 - **Daily job**: `GET /api/cron/daily` protected by `CRON_SECRET`
 
 ### Data model
 
-Every document except `Pharmacy` carries `pharmacyId`.
+Every row outside `Pharmacy` carries `pharmacyId`, and foreign keys include it, so a row cannot point
+into another pharmacy. Bill and delivery lines are tables of their own.
 
 - `Pharmacy` name, currency, alert and cover days
 - `User` name, email, passwordHash, role (`owner` | `staff`), active
@@ -79,9 +80,9 @@ Automated tests try to read and sell another pharmacy's stock.
 
 ### No double selling (atomic updates)
 
-Each batch is reduced with a conditional update: `{ _id, pharmacyId, quantity: { $gte: n } }` +
-`{ $inc: { quantity: -n } }`, inside a transaction. If two counters sell the last units at the same
-moment, one succeeds and the other gets "not enough stock". A test fires many sales at once.
+A sale locks the batches it needs (`for update`) inside a transaction, then reduces each one only
+while `quantity >= n`. A second sale waits and sees what is left. If two counters sell the last units
+at the same moment, one succeeds and the other gets "not enough stock". A test fires many sales at once.
 
 ### Roles
 

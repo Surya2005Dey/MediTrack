@@ -1,8 +1,10 @@
 import type { Metadata } from "next";
+import { eq } from "drizzle-orm";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { Field, PageHeader } from "@/components/ui";
+import { pharmacies } from "@/db/schema";
 import { requireOwner } from "@/lib/auth";
-import { Pharmacy } from "@/models";
+import { db } from "@/lib/db";
 import { updateSettings } from "./actions";
 
 export const metadata: Metadata = { title: "Settings" };
@@ -11,7 +13,7 @@ const CURRENCIES = ["INR", "USD", "EUR", "GBP", "BDT", "NPR", "PKR", "LKR"];
 
 export default async function SettingsPage() {
   const owner = await requireOwner();
-  const pharmacy = await Pharmacy.findById(owner.pharmacyId).lean();
+  const [pharmacy] = await db().select().from(pharmacies).where(eq(pharmacies.id, owner.pharmacyId));
   if (!pharmacy) return null;
 
   const zones = Array.from(
@@ -39,14 +41,14 @@ export default async function SettingsPage() {
             />
           </Field>
           <Field label="Phone">
-            <input name="phone" maxLength={30} defaultValue={pharmacy.phone} className="input" />
+            <input name="phone" maxLength={30} defaultValue={pharmacy.phone ?? ""} className="input" />
           </Field>
           <Field label="Address" className="md:col-span-2">
             <textarea
               name="address"
               rows={2}
               maxLength={300}
-              defaultValue={pharmacy.address}
+              defaultValue={pharmacy.address ?? ""}
               className="input"
             />
           </Field>

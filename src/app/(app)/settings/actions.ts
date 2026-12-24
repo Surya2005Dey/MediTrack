@@ -1,10 +1,12 @@
 "use server";
 
+import { eq } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
+import { pharmacies } from "@/db/schema";
 import { requireOwner } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { toActionError, type ActionState } from "@/lib/errors";
-import { Pharmacy } from "@/models";
 
 const settingsSchema = z.object({
   name: z.string().trim().min(2).max(100),
@@ -29,7 +31,7 @@ export async function updateSettings(_: ActionState, formData: FormData): Promis
   const owner = await requireOwner();
   try {
     const data = settingsSchema.parse(Object.fromEntries(formData));
-    await Pharmacy.updateOne({ _id: owner.pharmacyId }, data, { runValidators: true });
+    await db().update(pharmacies).set(data).where(eq(pharmacies.id, owner.pharmacyId));
     revalidatePath("/", "layout");
     return { ok: true, message: "Settings saved." };
   } catch (err) {

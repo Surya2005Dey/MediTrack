@@ -8,3 +8,7 @@ node_modules
 # database backups
 backup/
 dump/
+
+# local PostgreSQL data
+.pg-data/
+*.dump

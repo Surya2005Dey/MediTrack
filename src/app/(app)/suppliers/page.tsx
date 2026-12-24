@@ -1,15 +1,17 @@
 import type { Metadata } from "next";
+import { asc, eq } from "drizzle-orm";
 import { ChevronDown, Clock, Pencil, Truck, Undo2 } from "lucide-react";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { AddPanel } from "@/components/add-panel";
 import { EmptyState, Field, PageHeader } from "@/components/ui";
+import { suppliers as supplierRows, type Supplier } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
-import { Supplier, type ISupplier } from "@/models";
+import { db } from "@/lib/db";
 import { saveSupplier } from "./actions";
 
 export const metadata: Metadata = { title: "Suppliers" };
 
-function SupplierFields({ s }: { s?: ISupplier }) {
+function SupplierFields({ s }: { s?: Supplier }) {
   return (
     <>
       <Field label="Supplier name">
@@ -27,14 +29,14 @@ function SupplierFields({ s }: { s?: ISupplier }) {
           className="input"
           name="contactPerson"
           maxLength={80}
-          defaultValue={s?.contactPerson}
+          defaultValue={s?.contactPerson ?? ""}
         />
       </Field>
       <Field label="Phone">
-        <input className="input" name="phone" type="tel" maxLength={30} defaultValue={s?.phone} />
+        <input className="input" name="phone" type="tel" maxLength={30} defaultValue={s?.phone ?? ""} />
       </Field>
       <Field label="Email">
-        <input className="input" name="email" type="email" maxLength={200} defaultValue={s?.email} />
+        <input className="input" name="email" type="email" maxLength={200} defaultValue={s?.email ?? ""} />
       </Field>
       <Field label="Delivery time (days)">
         <input
@@ -66,7 +68,11 @@ function SupplierFields({ s }: { s?: ISupplier }) {
 
 export default async function SuppliersPage() {
   const user = await requireUser();
-  const suppliers = await Supplier.find({ pharmacyId: user.pharmacyId }).sort({ name: 1 }).lean();
+  const suppliers = await db()
+    .select()
+    .from(supplierRows)
+    .where(eq(supplierRows.pharmacyId, user.pharmacyId))
+    .orderBy(asc(supplierRows.name));
   const isOwner = user.role === "owner";
 
   return (
@@ -97,7 +103,7 @@ export default async function SuppliersPage() {
       ) : (
         <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-2">
           {suppliers.map((s) => (
-            <section key={String(s._id)} className="card">
+            <section key={s.id} className="card">
               <div className="flex items-start gap-3">
                 <span
                   aria-hidden
@@ -137,7 +143,7 @@ export default async function SuppliersPage() {
                     action={saveSupplier}
                     className="mt-3 grid grid-cols-1 items-end gap-4 sm:grid-cols-2"
                   >
-                    <input type="hidden" name="supplierId" value={String(s._id)} />
+                    <input type="hidden" name="supplierId" value={s.id} />
                     <SupplierFields s={s} />
                     <div className="col-span-full">
                       <SubmitButton>Save changes</SubmitButton>

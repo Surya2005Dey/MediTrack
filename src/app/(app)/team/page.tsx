@@ -1,19 +1,23 @@
 import type { Metadata } from "next";
+import { asc, eq } from "drizzle-orm";
 import { UserPlus } from "lucide-react";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { Field, PageHeader } from "@/components/ui";
+import { users } from "@/db/schema";
 import { requireOwner } from "@/lib/auth";
-import { User } from "@/models";
+import { db } from "@/lib/db";
 import { addMember, resetMemberPassword, setMemberActive } from "./actions";
 
 export const metadata: Metadata = { title: "Team" };
 
 export default async function TeamPage() {
   const owner = await requireOwner();
-  const members = await User.find({ pharmacyId: owner.pharmacyId })
-    .select("name email role active")
-    .sort({ createdAt: 1 })
-    .lean();
+  // only what the table shows: never the password hash
+  const members = await db()
+    .select({ id: users.id, name: users.name, email: users.email, role: users.role, active: users.active })
+    .from(users)
+    .where(eq(users.pharmacyId, owner.pharmacyId))
+    .orderBy(asc(users.createdAt));
 
   return (
     <>
@@ -61,7 +65,7 @@ export default async function TeamPage() {
           </thead>
           <tbody>
             {members.map((m) => {
-              const id = String(m._id);
+              const id = m.id;
               const self = id === owner.userId;
               return (
                 <tr key={id}>

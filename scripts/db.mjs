@@ -1,63 +1,45 @@
 /*
- * Starts a local, single-node MongoDB replica set for development (needed for transactions).
- * Uses its own port (27018) and data folder, so an installed MongoDB service is left alone.
+ * Starts a private PostgreSQL server for development and tests. It comes with `npm install`,
+ * listens only on this computer, on its own port, and keeps its data in .pg-data/.
  */
-import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, readdirSync } from "node:fs";
+import { existsSync } from "node:fs";
 import path from "node:path";
-import mongoose from "mongoose";
+import EmbeddedPostgres from "embedded-postgres";
+import { migrateDatabase } from "./migrate.mjs";
 
-const PORT = 27018;
-const dbPath = path.resolve(".mongo-data");
+const PORT = 54329;
+const USER = "meditrack"; // the password too: nothing outside this computer can connect
+const DATABASES = ["meditrack", "meditrack_test"];
+const databaseDir = path.resolve(".pg-data");
 
-function findMongod() {
-  if (process.env.MONGOD_PATH) return process.env.MONGOD_PATH;
-  const root = "C:\\Program Files\\MongoDB\\Server";
-  if (process.platform === "win32" && existsSync(root)) {
-    for (const version of readdirSync(root).sort().reverse()) {
-      const exe = path.join(root, version, "bin", "mongod.exe");
-      if (existsSync(exe)) return exe;
-    }
-  }
-  return "mongod";
-}
-
-async function initReplicaSet() {
-  const uri = `mongodb://127.0.0.1:${PORT}/admin?directConnection=true`;
-  for (let attempt = 0; attempt < 60; attempt++) {
-    try {
-      await mongoose.connect(uri, { serverSelectionTimeoutMS: 1000 });
-      break;
-    } catch {
-      await new Promise((r) => setTimeout(r, 500));
-    }
-  }
-  try {
-    await mongoose.connection.db.admin().command({
-      replSetInitiate: { _id: "rs0", members: [{ _id: 0, host: `127.0.0.1:${PORT}` }] },
-    });
-  } catch (err) {
-    if (err.codeName !== "AlreadyInitialized") throw err;
-  }
-  await mongoose.disconnect();
-  console.log(`MongoDB ready on 127.0.0.1:${PORT} (replica set rs0). Press Ctrl+C to stop.`);
-}
-
-mkdirSync(dbPath, { recursive: true });
-const child = spawn(
-  findMongod(),
-  ["--replSet", "rs0", "--port", String(PORT), "--bind_ip", "127.0.0.1", "--dbpath", dbPath, "--quiet"],
-  { stdio: ["ignore", "ignore", "inherit"] },
-);
-child.on("error", (err) => {
-  console.error("Could not start mongod. Install MongoDB or set MONGOD_PATH.", err.message);
-  process.exit(1);
+const server = new EmbeddedPostgres({
+  databaseDir,
+  user: USER,
+  password: USER,
+  port: PORT,
+  persistent: true,
+  // the same text rules as Neon, so names that clash there also clash here
+  initdbFlags: ["--encoding=UTF8", "--locale=C", "--locale-provider=builtin", "--builtin-locale=C.UTF-8"],
+  onLog: () => {},
 });
-child.on("exit", (code) => process.exit(code ?? 0));
-process.on("SIGINT", () => child.kill("SIGINT"));
 
-initReplicaSet().catch((err) => {
-  console.error(err);
-  child.kill();
-  process.exit(1);
-});
+if (!existsSync(path.join(databaseDir, "PG_VERSION"))) await server.initialise();
+await server.start();
+
+const client = server.getPgClient();
+await client.connect();
+const { rows } = await client.query("select datname from pg_database");
+await client.end();
+
+for (const name of DATABASES) {
+  if (!rows.some((row) => row.datname === name)) await server.createDatabase(name);
+  await migrateDatabase(`postgres://${USER}:${USER}@127.0.0.1:${PORT}/${name}`);
+}
+console.log(`PostgreSQL ready on 127.0.0.1:${PORT}. Press Ctrl+C to stop.`);
+
+for (const signal of ["SIGINT", "SIGTERM"]) {
+  process.on(signal, async () => {
+    await server.stop();
+    process.exit(0);
+  });
+}

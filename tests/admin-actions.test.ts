@@ -5,7 +5,9 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { updateSettings } from "@/app/(app)/settings/actions";
 import { saveSupplier } from "@/app/(app)/suppliers/actions";
 import { addMember, resetMemberPassword, setMemberActive } from "@/app/(app)/team/actions";
-import { Pharmacy, Supplier, User } from "@/models";
+import { and, eq } from "drizzle-orm";
+import { suppliers, users } from "@/db/schema";
+import { db } from "@/lib/db";
 import {
   currentUserFor,
   form,
@@ -17,10 +19,22 @@ import {
   restoreToken,
   type Tenant,
 } from "./app-helpers";
-import { makeSupplier, setupDb, teardownDb } from "./helpers";
+import {
+  count,
+  makeSupplier,
+  pharmacyById,
+  setupDb,
+  teardownDb,
+  userByEmail,
+  userById,
+} from "./helpers";
 
 let a: Tenant;
 let b: Tenant;
+
+const supplierCount = (t: Tenant) => count(suppliers, eq(suppliers.pharmacyId, t.pharmacyId));
+const supplierById = async (id: string) =>
+  (await db().select().from(suppliers).where(eq(suppliers.id, id)))[0];
 
 beforeAll(setupDb);
 afterAll(teardownDb);
@@ -47,17 +61,17 @@ describe("saveSupplier", () => {
       ok: true,
       message: "Apex added.",
     });
-    const created = await Supplier.findOne({ pharmacyId: a.pharmacyId }).lean();
+    const [created] = await db().select().from(suppliers).where(eq(suppliers.pharmacyId, a.pharmacyId));
     expect(created).toMatchObject({ name: "Apex", leadTimeDays: 4, returnWindowDays: 45 });
-    expect(await Supplier.countDocuments({ pharmacyId: b.pharmacyId })).toBe(0);
+    expect(await supplierCount(b)).toBe(0);
 
-    const supplierId = String(created!._id);
+    const supplierId = created.id;
     expect(await saveSupplier({}, fields({ supplierId, name: "APEX", email: "" }))).toEqual({
       ok: true,
       message: "Saved.",
     });
-    expect(await Supplier.findById(supplierId).lean()).toMatchObject({ name: "APEX", email: "" });
-    expect(await Supplier.countDocuments({ pharmacyId: a.pharmacyId })).toBe(1);
+    expect(await supplierById(supplierId)).toMatchObject({ name: "APEX", email: "" });
+    expect(await supplierCount(a)).toBe(1);
   });
 
   it.each([
@@ -98,7 +112,7 @@ describe("saveSupplier", () => {
         saveSupplier({}, fields({ name })),
       ),
     );
-    expect(await Supplier.countDocuments({ pharmacyId: a.pharmacyId })).toBe(1);
+    expect(await supplierCount(a)).toBe(1);
   });
 });
 
@@ -114,10 +128,10 @@ describe("addMember", () => {
     const state = await add({ email, role, pharmacyId: b.pharmacyId });
     expect(state.message).toMatch(/^Priya added\. Temporary password: [\w-]{12} \(shown only once\)\.$/);
     const password = /password: (\S+) /.exec(state.message!)![1];
-    const user = await User.findOne({ email: email.toLowerCase() }).lean();
+    const user = await userByEmail(email.toLowerCase());
     expect(user).toMatchObject({ role, active: true });
-    expect(String(user!.pharmacyId)).toBe(a.pharmacyId);
-    expect(await bcrypt.compare(password, user!.passwordHash)).toBe(true);
+    expect(user.pharmacyId).toBe(a.pharmacyId);
+    expect(await bcrypt.compare(password, user.passwordHash)).toBe(true);
   });
 
   it.each([
@@ -145,9 +159,9 @@ describe("setMemberActive", () => {
 
   it("disables and re-enables a member", async () => {
     expect(await set(a.staff.id, false)).toEqual({ ok: true });
-    expect((await User.findById(a.staff.id).lean())?.active).toBe(false);
+    expect((await userById(a.staff.id)).active).toBe(false);
     expect(await set(a.staff.id, true)).toEqual({ ok: true });
-    expect((await User.findById(a.staff.id).lean())?.active).toBe(true);
+    expect((await userById(a.staff.id)).active).toBe(true);
   });
 
   it("can disable a second owner", async () => {
@@ -157,13 +171,13 @@ describe("setMemberActive", () => {
 
   it("cannot disable yourself", async () => {
     expect(await set(a.owner.id, false)).toEqual({ error: "You cannot disable your own account." });
-    expect((await User.findById(a.owner.id).lean())?.active).toBe(true);
+    expect((await userById(a.owner.id)).active).toBe(true);
   });
 
   it("cannot disable yourself with your id in capitals", async () => {
     await makeUser(a.pharmacyId, "owner", "Second");
     await set(a.owner.id.toUpperCase(), false);
-    expect((await User.findById(a.owner.id).lean())?.active).toBe(true);
+    expect((await userById(a.owner.id)).active).toBe(true);
   });
 
   it("never leaves a pharmacy without an active owner, even when two disable each other", async () => {
@@ -171,7 +185,8 @@ describe("setMemberActive", () => {
     const firstToken = await signInAs(a.owner);
     const secondToken = await signInAs(second);
     for (let round = 0; round < 5; round++) {
-      await User.updateMany({ pharmacyId: a.pharmacyId, role: "owner" }, { active: true });
+      const owners = and(eq(users.pharmacyId, a.pharmacyId), eq(users.role, "owner"));
+      await db().update(users).set({ active: true }).where(owners);
       restoreToken(firstToken);
       const one = set(second.id, false);
       // let the first request read its cookie before the "other browser" takes over
@@ -179,9 +194,7 @@ describe("setMemberActive", () => {
       restoreToken(secondToken);
       const two = set(a.owner.id, false);
       await Promise.allSettled([one, two]);
-      expect(
-        await User.countDocuments({ pharmacyId: a.pharmacyId, role: "owner", active: true }),
-      ).toBeGreaterThan(0);
+      expect(await count(users, and(owners, eq(users.active, true)))).toBeGreaterThan(0);
     }
   });
 
@@ -247,13 +260,13 @@ describe("updateSettings", () => {
     });
 
   it("saves to the owner's own pharmacy only, ignoring protected fields", async () => {
-    const other = await Pharmacy.findById(b.pharmacyId).lean();
+    const other = await pharmacyById(b.pharmacyId);
     const state = await updateSettings(
       {},
-      fields({ _id: b.pharmacyId, pharmacyId: b.pharmacyId, isDemo: "true", billSeq: 999 }),
+      fields({ id: b.pharmacyId, pharmacyId: b.pharmacyId, isDemo: "true", billSeq: 999 }),
     );
     expect(state).toEqual({ ok: true, message: "Settings saved." });
-    expect(await Pharmacy.findById(a.pharmacyId).lean()).toMatchObject({
+    expect(await pharmacyById(a.pharmacyId)).toMatchObject({
       name: "Renamed Pharmacy",
       phone: "12345",
       currency: "USD",
@@ -263,7 +276,7 @@ describe("updateSettings", () => {
       isDemo: false,
       billSeq: 0,
     });
-    expect(await Pharmacy.findById(b.pharmacyId).lean()).toEqual(other);
+    expect(await pharmacyById(b.pharmacyId)).toEqual(other);
   });
 
   it.each([

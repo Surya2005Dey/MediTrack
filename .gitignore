@@ -50,3 +50,7 @@ dump/
 
 # local test login, holds a password
 scripts/test-account.example.json
+
+# local PostgreSQL data
+.pg-data/
+*.dump

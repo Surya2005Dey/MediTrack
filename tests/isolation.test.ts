@@ -1,9 +1,12 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { Adjustment, Purchase } from "@/models";
+import { eq } from "drizzle-orm";
+import { adjustments, batches, purchases, saleLines, sales, suppliers } from "@/db/schema";
+import { db } from "@/lib/db";
 import { getInsights } from "@/services/insights";
 import { adjustStock, createSale, receiveStock, type Ctx } from "@/services/stock";
 import {
   batchId,
+  count,
   line,
   makeMedicine,
   makePharmacy,
@@ -61,7 +64,7 @@ describe("pharmacy B cannot reach pharmacy A", () => {
       receiveStock(b, { supplierId: aSupplier, lines: [line(bMed, "B2", 100, 5)] }),
     ).rejects.toThrow("Supplier not found");
     expect(await quantities(b)).toEqual({ "B-BATCH": 4 });
-    expect(await Purchase.countDocuments({ pharmacyId: b.pharmacyId })).toBe(1);
+    expect(await count(purchases, eq(purchases.pharmacyId, b.pharmacyId))).toBe(1);
   });
 
   it("cannot adjust A's batch", async () => {
@@ -69,7 +72,7 @@ describe("pharmacy B cannot reach pharmacy A", () => {
       adjustStock(b, { batchId: await batchId(a, "A-GOOD"), quantity: 1, reason: "damaged" }),
     ).rejects.toThrow("Batch not found");
     await untouched();
-    expect(await Adjustment.countDocuments({})).toBe(0);
+    expect(await count(adjustments)).toBe(0);
   });
 
   it("ignores a pharmacyId smuggled into the input", async () => {
@@ -89,5 +92,64 @@ describe("pharmacy B cannot reach pharmacy A", () => {
     const theirs = await getInsights(a.pharmacyId);
     expect(theirs.totals.expiredValue).toBe(900);
     expect(theirs.medicines.map((m) => m.medicineId)).toEqual([aMed]);
+  });
+});
+
+/* The application filters every query, and the database refuses a mix-up as well. */
+describe("the database itself refuses links between pharmacies", () => {
+  const foreignKey = { cause: { code: "23503" } };
+  const batch = () => ({
+    batchNo: "X1",
+    expiryDate: new Date("2030-01-01"),
+    quantity: 1,
+    costPrice: 1,
+    sellPrice: 2,
+  });
+
+  it("a batch for another pharmacy's medicine or supplier", async () => {
+    await expect(
+      db().insert(batches).values({ ...batch(), pharmacyId: b.pharmacyId, medicineId: aMed }),
+    ).rejects.toMatchObject(foreignKey);
+    await expect(
+      db()
+        .insert(batches)
+        .values({ ...batch(), pharmacyId: b.pharmacyId, medicineId: bMed, supplierId: aSupplier }),
+    ).rejects.toMatchObject(foreignKey);
+    const [own] = await db().select().from(suppliers).where(eq(suppliers.id, aSupplier));
+    expect(own.pharmacyId).toBe(a.pharmacyId);
+  });
+
+  it("a bill line that uses another pharmacy's batch", async () => {
+    const [bill] = await db()
+      .insert(sales)
+      .values({
+        pharmacyId: b.pharmacyId,
+        billNo: 9999,
+        totalAmount: 1,
+        totalCost: 1,
+        createdBy: b.userId,
+        createdByName: b.userName,
+      })
+      .returning();
+    await expect(
+      db()
+        .insert(saleLines)
+        .values({
+          ...batch(),
+          saleId: bill.id,
+          pharmacyId: b.pharmacyId,
+          lineNo: 1,
+          medicineId: bMed,
+          batchId: await batchId(a, "A-GOOD"),
+          medicineName: "x",
+        }),
+    ).rejects.toMatchObject(foreignKey);
+    await db().delete(sales).where(eq(sales.id, bill.id));
+  });
+
+  it("a stock level below zero", async () => {
+    await expect(
+      db().update(batches).set({ quantity: -1 }).where(eq(batches.medicineId, bMed)),
+    ).rejects.toMatchObject({ cause: { code: "23514" } });
   });
 });

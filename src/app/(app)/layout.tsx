@@ -1,14 +1,19 @@
 import Link from "next/link";
+import { and, eq } from "drizzle-orm";
 import { LogOut } from "lucide-react";
 import { logout } from "@/app/(auth)/actions";
 import { Logo } from "@/components/logo";
 import { Nav, Sidebar } from "@/components/nav";
+import { notifications } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
-import { Notification } from "@/models";
+import { db } from "@/lib/db";
 
 export default async function AppLayout({ children }: { children: React.ReactNode }) {
   const user = await requireUser();
-  const unread = await Notification.countDocuments({ pharmacyId: user.pharmacyId, read: false });
+  const unread = await db().$count(
+    notifications,
+    and(eq(notifications.pharmacyId, user.pharmacyId), eq(notifications.read, false)),
+  );
 
   return (
     <div className="flex min-h-screen flex-col md:flex-row">

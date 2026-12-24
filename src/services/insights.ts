@@ -2,11 +2,18 @@
  * One place that turns raw stock + sales into forecasts and "what should I do" actions.
  * Used by dashboard, inventory, alerts, reports and the daily job.
  */
-import { Types } from "mongoose";
-import { connectDb } from "@/lib/db";
+import { and, asc, desc, eq, gt, gte, isNotNull, sql } from "drizzle-orm";
+import {
+  batches as batchRows,
+  medicines as medicineRows,
+  pharmacies,
+  saleLines,
+  sales,
+  suppliers as supplierRows,
+} from "@/db/schema";
+import { db } from "@/lib/db";
 import { addDays, daysBetween, formatDate, todayIn, units } from "@/lib/format";
 import { forecastMedicine, VELOCITY_WINDOW_DAYS, type MedicineForecast } from "@/lib/forecast";
-import { Batch, Medicine, Pharmacy, Sale, Supplier } from "@/models";
 
 export interface MedicineInsight extends MedicineForecast {
   medicineId: string;
@@ -47,75 +54,91 @@ export interface Insights {
 }
 
 export async function getInsights(pharmacyId: string): Promise<Insights> {
-  await connectDb();
-  const tenantId = new Types.ObjectId(pharmacyId);
-  const pharmacy = await Pharmacy.findById(tenantId).lean();
+  const [pharmacy] = await db().select().from(pharmacies).where(eq(pharmacies.id, pharmacyId));
   if (!pharmacy) throw new Error("Pharmacy not found");
 
   const today = todayIn(pharmacy.timezone);
   const since = addDays(new Date(), -VELOCITY_WINDOW_DAYS);
 
   const [medicines, batches, suppliers, sold, everSold, latestSupplied] = await Promise.all([
-    Medicine.find({ pharmacyId: tenantId }).sort({ name: 1 }).lean(),
-    Batch.find({ pharmacyId: tenantId, quantity: { $gt: 0 } }).lean(),
-    Supplier.find({ pharmacyId: tenantId }).lean(),
-    Sale.aggregate<{ _id: Types.ObjectId; qty: number }>([
-      { $match: { pharmacyId: tenantId, createdAt: { $gte: since } } },
-      { $unwind: "$lines" },
-      { $group: { _id: "$lines.medicineId", qty: { $sum: "$lines.quantity" } } },
-    ]),
-    Sale.distinct("lines.medicineId", { pharmacyId: tenantId }),
+    db()
+      .select()
+      .from(medicineRows)
+      .where(eq(medicineRows.pharmacyId, pharmacyId))
+      .orderBy(asc(medicineRows.name)),
+    db()
+      .select()
+      .from(batchRows)
+      .where(and(eq(batchRows.pharmacyId, pharmacyId), gt(batchRows.quantity, 0)))
+      // the order a sale takes them in, so the forecast and the counter agree
+      .orderBy(asc(batchRows.expiryDate), asc(batchRows.createdAt), asc(batchRows.id)),
+    db().select().from(supplierRows).where(eq(supplierRows.pharmacyId, pharmacyId)),
+    db()
+      .select({
+        medicineId: saleLines.medicineId,
+        qty: sql`sum(${saleLines.quantity})`.mapWith(Number),
+      })
+      .from(saleLines)
+      .innerJoin(sales, eq(sales.id, saleLines.saleId))
+      .where(and(eq(saleLines.pharmacyId, pharmacyId), gte(sales.createdAt, since)))
+      .groupBy(saleLines.medicineId),
+    db()
+      .selectDistinct({ medicineId: saleLines.medicineId })
+      .from(saleLines)
+      .where(eq(saleLines.pharmacyId, pharmacyId)),
     // includes sold-out batches: an empty shelf is when the lead time matters most
-    Batch.aggregate<{ _id: Types.ObjectId; supplierId: Types.ObjectId }>([
-      { $match: { pharmacyId: tenantId, supplierId: { $ne: null } } },
-      { $sort: { createdAt: -1 } },
-      { $group: { _id: "$medicineId", supplierId: { $first: "$supplierId" } } },
-    ]),
+    db()
+      .selectDistinctOn([batchRows.medicineId], {
+        medicineId: batchRows.medicineId,
+        supplierId: batchRows.supplierId,
+      })
+      .from(batchRows)
+      .where(and(eq(batchRows.pharmacyId, pharmacyId), isNotNull(batchRows.supplierId)))
+      .orderBy(asc(batchRows.medicineId), desc(batchRows.createdAt)),
   ]);
-  const soldIds = new Set(everSold.map(String));
-  const latestSupplier = new Map(latestSupplied.map((r) => [String(r._id), String(r.supplierId)]));
+  const soldIds = new Set(everSold.map((r) => r.medicineId));
+  const latestSupplier = new Map(latestSupplied.map((r) => [r.medicineId, r.supplierId!]));
 
-  const supplierById = new Map(suppliers.map((s) => [String(s._id), s]));
-  const soldById = new Map(sold.map((s) => [String(s._id), s.qty]));
-  const batchesByMedicine = Map.groupBy(batches, (b) => String(b.medicineId));
+  const supplierById = new Map(suppliers.map((s) => [s.id, s]));
+  const soldById = new Map(sold.map((s) => [s.medicineId, s.qty]));
+  const batchesByMedicine = Map.groupBy(batches, (b) => b.medicineId);
 
   const insights: MedicineInsight[] = medicines.map((m) => {
-    const own = batchesByMedicine.get(String(m._id)) ?? [];
-    const leadTimeDays =
-      supplierById.get(latestSupplier.get(String(m._id)) ?? "")?.leadTimeDays ?? 3;
+    const own = batchesByMedicine.get(m.id) ?? [];
+    const leadTimeDays = supplierById.get(latestSupplier.get(m.id) ?? "")?.leadTimeDays ?? 3;
 
     const forecast = forecastMedicine({
       batches: own.map((b) => {
-        const supplier = b.supplierId ? supplierById.get(String(b.supplierId)) : undefined;
+        const supplier = b.supplierId ? supplierById.get(b.supplierId) : undefined;
         return {
-          id: String(b._id),
+          id: b.id,
           batchNo: b.batchNo,
           expiryDate: b.expiryDate,
           quantity: b.quantity,
           costPrice: b.costPrice,
           sellPrice: b.sellPrice,
-          supplierId: supplier ? String(supplier._id) : undefined,
+          supplierId: supplier?.id,
           supplierName: supplier?.name,
           returnWindowDays: supplier?.returnWindowDays,
         };
       }),
-      unitsSold: soldById.get(String(m._id)) ?? 0,
+      unitsSold: soldById.get(m.id) ?? 0,
       historyDays: daysBetween(m.createdAt, new Date()) + 1,
       today,
       reorderLevel: m.reorderLevel,
       leadTimeDays,
       coverDays: pharmacy.coverDays,
-      everSold: soldIds.has(String(m._id)),
+      everSold: soldIds.has(m.id),
     });
 
     return {
       ...forecast,
-      medicineId: String(m._id),
+      medicineId: m.id,
       name: m.name,
-      genericName: m.genericName,
+      genericName: m.genericName ?? undefined,
       form: m.form,
       unit: m.unit,
-      shelf: m.shelf,
+      shelf: m.shelf ?? undefined,
       reorderLevel: m.reorderLevel,
       stockValue: forecast.batches.reduce(
         (n, b) => n + (b.expired ? 0 : b.quantity * b.costPrice),

@@ -6,8 +6,10 @@ import { changeOwnPassword } from "@/app/(app)/account/actions";
 import { resetMemberPassword, setMemberActive } from "@/app/(app)/team/actions";
 import { createMedicine } from "@/app/(app)/inventory/actions";
 import { login } from "@/app/(auth)/actions";
+import { eq } from "drizzle-orm";
+import { medicines, users } from "@/db/schema";
 import { getCurrentUser } from "@/lib/auth";
-import { Medicine, User } from "@/models";
+import { db } from "@/lib/db";
 import {
   currentUserFor,
   form,
@@ -21,7 +23,7 @@ import {
   restoreToken,
   type Tenant,
 } from "./app-helpers";
-import { setupDb, teardownDb } from "./helpers";
+import { count, setupDb, teardownDb, userById } from "./helpers";
 
 let tenant: Tenant;
 
@@ -75,9 +77,15 @@ describe("session token", () => {
     for (const token of bad) expect(await currentUserFor(token)).toBeNull();
   });
 
+  it("ignores a properly signed token whose id is not one of ours", async () => {
+    // sign-ins made before the change of database carry a different kind of id
+    const old = await sign("66f1a2b3c4d5e6f7a8b9c0d1", process.env.AUTH_SECRET!);
+    expect(await currentUserFor(old)).toBeNull();
+  });
+
   it("stops working when the account is deleted", async () => {
     const token = await signInAs(tenant.staff);
-    await User.deleteOne({ _id: tenant.staff.id });
+    await db().delete(users).where(eq(users.id, tenant.staff.id));
     expect(await currentUserFor(token)).toBeNull();
   });
 });
@@ -164,9 +172,9 @@ describe("owner actions on a team member", () => {
     expect(temporary).toHaveLength(12);
 
     expect(await currentUserFor(member)).toBeNull();
-    const user = await User.findById(tenant.staff.id).lean();
-    expect(user!.sessionVersion).toBe(1);
-    expect(await bcrypt.compare(PASSWORD, user!.passwordHash)).toBe(false);
+    const user = await userById(tenant.staff.id);
+    expect(user.sessionVersion).toBe(1);
+    expect(await bcrypt.compare(PASSWORD, user.passwordHash)).toBe(false);
 
     signOut();
     expect(
@@ -185,7 +193,7 @@ describe("owner actions on a team member", () => {
     restoreToken(member);
     expect(await getCurrentUser()).toBeNull();
     expect(await redirectOf(medicine("While disabled"))).toBe("/login");
-    expect(await Medicine.countDocuments({ name: "While disabled" })).toBe(0);
+    expect(await count(medicines, eq(medicines.name, "While disabled"))).toBe(0);
     signOut();
     expect((await login({}, form({ email: tenant.staff.email, password: PASSWORD }))).error).toBe(
       "Wrong email or password.",

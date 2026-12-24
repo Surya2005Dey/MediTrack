@@ -1,11 +1,13 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { isValidObjectId } from "mongoose";
+import { and, asc, eq } from "drizzle-orm";
 import { Plus } from "lucide-react";
+import { pharmacies, saleLines, sales } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { formatDate, formatDateTime, formatMoney } from "@/lib/format";
-import { Pharmacy, Sale } from "@/models";
+import { isId } from "@/lib/ids";
 import { PrintButton } from "./print-button";
 
 export const metadata: Metadata = { title: "Bill" };
@@ -13,15 +15,39 @@ export const metadata: Metadata = { title: "Bill" };
 export default async function BillPage({ params }: { params: Promise<{ id: string }> }) {
   const user = await requireUser();
   const { id } = await params;
-  if (!isValidObjectId(id)) notFound();
+  if (!isId(id)) notFound();
 
-  const [sale, pharmacy] = await Promise.all([
-    Sale.findOne({ _id: id, pharmacyId: user.pharmacyId })
-      .select("-totalCost -lines.costPrice")
-      .lean(),
-    Pharmacy.findById(user.pharmacyId).select("name address phone").lean(),
+  // staff print bills too, so cost prices are not read here at all
+  const [[bill], lines, [pharmacy]] = await Promise.all([
+    db()
+      .select({
+        billNo: sales.billNo,
+        customerName: sales.customerName,
+        totalAmount: sales.totalAmount,
+        createdByName: sales.createdByName,
+        createdAt: sales.createdAt,
+      })
+      .from(sales)
+      .where(and(eq(sales.id, id), eq(sales.pharmacyId, user.pharmacyId))),
+    db()
+      .select({
+        batchId: saleLines.batchId,
+        medicineName: saleLines.medicineName,
+        batchNo: saleLines.batchNo,
+        expiryDate: saleLines.expiryDate,
+        quantity: saleLines.quantity,
+        sellPrice: saleLines.sellPrice,
+      })
+      .from(saleLines)
+      .where(and(eq(saleLines.saleId, id), eq(saleLines.pharmacyId, user.pharmacyId)))
+      .orderBy(asc(saleLines.lineNo)),
+    db()
+      .select({ name: pharmacies.name, address: pharmacies.address, phone: pharmacies.phone })
+      .from(pharmacies)
+      .where(eq(pharmacies.id, user.pharmacyId)),
   ]);
-  if (!sale || !pharmacy) notFound();
+  if (!bill || !pharmacy) notFound();
+  const sale = { ...bill, lines };
 
   const { currency, timezone } = user.pharmacy;
 
@@ -74,7 +100,7 @@ export default async function BillPage({ params }: { params: Promise<{ id: strin
             </thead>
             <tbody>
               {sale.lines.map((l) => (
-                <tr key={String(l.batchId)}>
+                <tr key={l.batchId}>
                   <td className="font-medium">{l.medicineName}</td>
                   <td>
                     {l.batchNo}

@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from "node:crypto";
-import { connectDb } from "@/lib/db";
-import { Pharmacy } from "@/models";
+import { eq } from "drizzle-orm";
+import { pharmacies } from "@/db/schema";
+import { db } from "@/lib/db";
+import { reason } from "@/lib/errors";
+import { removeExpiredAttempts } from "@/lib/throttle";
 import { runAlertJob } from "@/services/alerts";
 
 export const maxDuration = 60;
@@ -20,21 +23,22 @@ function authorised(request: Request): boolean {
 export async function GET(request: Request) {
   if (!authorised(request)) return Response.json({ error: "Unauthorized" }, { status: 401 });
 
-  await connectDb();
-  const pharmacies = await Pharmacy.find({ isDemo: { $ne: true } })
-    .select("_id")
-    .lean();
+  await removeExpiredAttempts();
+  const live = await db()
+    .select({ id: pharmacies.id })
+    .from(pharmacies)
+    .where(eq(pharmacies.isDemo, false));
 
-  const totals = { pharmacies: pharmacies.length, created: 0, resolved: 0, emailed: 0, failed: 0 };
-  for (const { _id } of pharmacies) {
+  const totals = { pharmacies: live.length, created: 0, resolved: 0, emailed: 0, failed: 0 };
+  for (const { id } of live) {
     try {
-      const result = await runAlertJob(String(_id));
+      const result = await runAlertJob(id);
       totals.created += result.created;
       totals.resolved += result.resolved;
       totals.emailed += result.emailed;
     } catch (err) {
       totals.failed++;
-      console.error(`Daily job failed for pharmacy ${_id}`, err);
+      console.error(`Daily job failed for pharmacy ${id}:`, reason(err));
     }
   }
 

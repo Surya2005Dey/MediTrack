@@ -1,15 +1,15 @@
 "use server";
 
-import mongoose from "mongoose";
+import { and, eq, gt, ne, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
+import { adjustments, batches, medicines, purchaseLines, saleLines } from "@/db/schema";
 import { requireOwner, requireUser } from "@/lib/auth";
+import { db, inTransaction } from "@/lib/db";
 import { AppError, toActionError, type ActionState } from "@/lib/errors";
-import { Adjustment, Batch, Medicine, Notification, Purchase, Sale } from "@/models";
+import { idSchema as id } from "@/lib/ids";
 import { adjustStock } from "@/services/stock";
-
-const id = z.string().regex(/^[a-f0-9]{24}$/i, "Invalid id");
 
 const medicineSchema = z.object({
   name: z.string().trim().min(2, "Enter the medicine name").max(100),
@@ -22,13 +22,16 @@ const medicineSchema = z.object({
 
 /** Names are unique per pharmacy, ignoring upper and lower case. */
 async function assertNameFree(pharmacyId: string, name: string, exceptId?: string) {
-  const clash = await Medicine.findOne({
-    pharmacyId,
-    name,
-    ...(exceptId ? { _id: { $ne: exceptId } } : {}),
-  })
-    .collation({ locale: "en", strength: 2 })
-    .lean();
+  const [clash] = await db()
+    .select({ name: medicines.name })
+    .from(medicines)
+    .where(
+      and(
+        eq(medicines.pharmacyId, pharmacyId),
+        sql`lower(${medicines.name}) = lower(${name})`,
+        exceptId ? ne(medicines.id, exceptId) : undefined,
+      ),
+    );
   if (clash) throw new AppError(`${clash.name} is already in your inventory.`);
 }
 
@@ -37,7 +40,7 @@ export async function createMedicine(_: ActionState, formData: FormData): Promis
   try {
     const data = medicineSchema.parse(Object.fromEntries(formData));
     await assertNameFree(user.pharmacyId, data.name);
-    await Medicine.create({ ...data, pharmacyId: user.pharmacyId });
+    await db().insert(medicines).values({ ...data, pharmacyId: user.pharmacyId });
     revalidatePath("/", "layout");
     return { ok: true, message: `${data.name} added. Receive stock under "Stock in".` };
   } catch (err) {
@@ -51,11 +54,12 @@ export async function updateMedicine(_: ActionState, formData: FormData): Promis
     const medicineId = id.parse(formData.get("medicineId"));
     const data = medicineSchema.parse(Object.fromEntries(formData));
     await assertNameFree(user.pharmacyId, data.name, medicineId);
-    const res = await Medicine.updateOne(
-      { _id: medicineId, pharmacyId: user.pharmacyId },
-      { $set: data },
-    );
-    if (res.matchedCount !== 1) throw new AppError("Medicine not found");
+    const changed = await db()
+      .update(medicines)
+      .set(data)
+      .where(and(eq(medicines.id, medicineId), eq(medicines.pharmacyId, user.pharmacyId)))
+      .returning({ id: medicines.id });
+    if (changed.length !== 1) throw new AppError("Medicine not found");
     revalidatePath("/", "layout");
     return { ok: true, message: "Saved." };
   } catch (err) {
@@ -68,20 +72,29 @@ export async function deleteMedicine(_: ActionState, formData: FormData): Promis
   try {
     const medicineId = id.parse(formData.get("medicineId"));
     const { pharmacyId } = user;
-    // One transaction, deleting first: a stock-in running at the same moment writes to the
-    // same medicine, so one of the two is retried and no orphan batch can be left behind.
-    await mongoose.connection.transaction(async (session) => {
-      const res = await Medicine.deleteOne({ _id: medicineId, pharmacyId }, { session });
-      if (res.deletedCount !== 1) throw new AppError("Medicine not found");
-      // one at a time: a transaction session cannot run queries in parallel
-      const used =
-        (await Batch.exists({ pharmacyId, medicineId, quantity: { $gt: 0 } }).session(session)) ||
-        (await Sale.exists({ pharmacyId, "lines.medicineId": medicineId }).session(session)) ||
-        (await Purchase.exists({ pharmacyId, "lines.medicineId": medicineId }).session(session)) ||
-        (await Adjustment.exists({ pharmacyId, medicineId }).session(session));
+    await inTransaction(async (tx) => {
+      // locked first: a stock-in running at the same moment has to finish before we look
+      const own = and(eq(medicines.id, medicineId), eq(medicines.pharmacyId, pharmacyId));
+      const [medicine] = await tx.select({ id: medicines.id }).from(medicines).where(own).for("update");
+      if (!medicine) throw new AppError("Medicine not found");
+
+      const stock = and(eq(batches.pharmacyId, pharmacyId), eq(batches.medicineId, medicineId));
+      let used = false;
+      // one at a time: a transaction has one connection
+      for (const [table, where] of [
+        [batches, and(stock, gt(batches.quantity, 0))],
+        [saleLines, and(eq(saleLines.pharmacyId, pharmacyId), eq(saleLines.medicineId, medicineId))],
+        [purchaseLines, and(eq(purchaseLines.pharmacyId, pharmacyId), eq(purchaseLines.medicineId, medicineId))],
+        [adjustments, and(eq(adjustments.pharmacyId, pharmacyId), eq(adjustments.medicineId, medicineId))],
+      ] as const) {
+        const rows = await tx.select({ one: sql`1` }).from(table).where(where).limit(1);
+        used ||= rows.length > 0;
+      }
       if (used) throw new AppError("This medicine has stock or history, so it cannot be deleted.");
-      await Batch.deleteMany({ pharmacyId, medicineId }, { session });
-      await Notification.deleteMany({ pharmacyId, medicineId }, { session });
+
+      await tx.delete(batches).where(stock);
+      // its alerts are removed with it by the database
+      await tx.delete(medicines).where(own);
     });
     revalidatePath("/", "layout");
   } catch (err) {

@@ -1,9 +1,14 @@
 /* Fixtures for server action and route tests. */
 import { cookieJar, Redirect } from "./next-runtime";
 import bcrypt from "bcryptjs";
+import { getTableName, is, sql } from "drizzle-orm";
+import { PgTable } from "drizzle-orm/pg-core";
+import * as schema from "@/db/schema";
+import { pharmacies, users, type Role } from "@/db/schema";
 import { createSession, getCurrentUser } from "@/lib/auth";
-import { allModels, Pharmacy, User, type Role } from "@/models";
+import { db } from "@/lib/db";
 import type { Ctx } from "@/services/stock";
+import { userById } from "./helpers";
 
 export const COOKIE = "mt_session";
 export const PASSWORD = "test-password-1";
@@ -28,26 +33,28 @@ export async function makeUser(
   pharmacyId: string,
   role: Role,
   name: string,
-  extra: Record<string, unknown> = {},
+  extra: Partial<typeof users.$inferInsert> = {},
 ): Promise<Account> {
   // low cost factor keeps the tests quick; the code under test only compares against it
   cheapHash ??= bcrypt.hash(PASSWORD, 4);
   const email = uniqueEmail(role);
-  const user = await User.create({
-    pharmacyId,
-    name,
-    email,
-    role,
-    passwordHash: await cheapHash,
-    ...extra,
-  });
-  return { id: String(user._id), email, name };
+  const [user] = await db()
+    .insert(users)
+    .values({ pharmacyId, name, email, role, passwordHash: await cheapHash, ...extra })
+    .returning();
+  return { id: user.id, email, name };
 }
 
 /** A pharmacy with one owner and one staff member. Can be used as a service Ctx. */
-export async function makeTenant(label: string, extra: Record<string, unknown> = {}) {
-  const pharmacy = await Pharmacy.create({ name: `${label} Pharmacy`, ...extra });
-  const pharmacyId = String(pharmacy._id);
+export async function makeTenant(
+  label: string,
+  extra: Partial<typeof pharmacies.$inferInsert> = {},
+) {
+  const [pharmacy] = await db()
+    .insert(pharmacies)
+    .values({ name: `${label} Pharmacy`, ...extra })
+    .returning();
+  const pharmacyId = pharmacy.id;
   const owner = await makeUser(pharmacyId, "owner", `${label} Owner`);
   const staff = await makeUser(pharmacyId, "staff", `${label} Staff`);
   return { pharmacyId, userId: owner.id, userName: owner.name, owner, staff } satisfies Tenant;
@@ -60,7 +67,7 @@ export function signOut() {
 /** Start a fresh browser signed in as this account. Returns the session token. */
 export async function signInAs(account: Account) {
   signOut();
-  const user = await User.findById(account.id).lean();
+  const user = await userById(account.id);
   await createSession(account.id, user?.sessionVersion ?? 0);
   return sessionToken()!;
 }
@@ -94,13 +101,20 @@ export async function redirectOf(pending: Promise<unknown>): Promise<string> {
   }
 }
 
+const tableNames = Object.values(schema)
+  .filter((value) => is(value, PgTable))
+  .map((table) => getTableName(table as PgTable))
+  .sort();
+
 /** Everything stored, to prove that a refused request changed nothing. */
 export async function snapshot() {
   const entries = await Promise.all(
-    allModels.map(async (model) => [
-      model.modelName,
-      await model.collection.find({}).sort({ _id: 1 }).toArray(),
-    ]),
+    tableNames.map(async (name) => {
+      const { rows } = await db().execute<{ row: string }>(
+        sql`select to_jsonb(t)::text as row from ${sql.identifier(name)} t order by 1`,
+      );
+      return [name, rows.map((r) => r.row)];
+    }),
   );
   return JSON.stringify(Object.fromEntries(entries));
 }

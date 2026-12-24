@@ -9,6 +9,7 @@ export default defineConfig({
     hookTimeout: 60_000,
     // integration tests share one database
     fileParallelism: false,
-    env: { MONGODB_URI: "mongodb://127.0.0.1:27018/meditrack_test?replicaSet=rs0" },
+    // the local server from `npm run db`; this replaces any DATABASE_URL in the shell
+    env: { DATABASE_URL: "postgres://meditrack:meditrack@127.0.0.1:54329/meditrack_test" },
   },
 });

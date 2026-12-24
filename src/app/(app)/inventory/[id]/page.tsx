@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
+import { and, eq } from "drizzle-orm";
 import {
   CalendarClock,
   ChevronDown,
@@ -14,10 +15,11 @@ import {
 } from "lucide-react";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { EmptyState, Field, PageHeader, SectionHeader, Stat } from "@/components/ui";
+import { adjustments, purchaseLines, saleLines } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { VELOCITY_WINDOW_DAYS, type BatchRisk } from "@/lib/forecast";
 import { formatDate, formatMoney, units } from "@/lib/format";
-import { Adjustment, Purchase, Sale } from "@/models";
 import { getInsights } from "@/services/insights";
 import { adjustBatch, deleteMedicine, updateMedicine } from "../actions";
 import { MedicineFields } from "../medicine-fields";
@@ -110,11 +112,11 @@ export default async function MedicinePage({ params }: { params: Promise<{ id: s
   let canDelete = false;
   if (isOwner && m.batches.length === 0) {
     const { pharmacyId } = user;
-    const history = await Promise.all([
-      Sale.exists({ pharmacyId, "lines.medicineId": m.medicineId }),
-      Purchase.exists({ pharmacyId, "lines.medicineId": m.medicineId }),
-      Adjustment.exists({ pharmacyId, medicineId: m.medicineId }),
-    ]);
+    const history = await Promise.all(
+      [saleLines, purchaseLines, adjustments].map((table) =>
+        db().$count(table, and(eq(table.pharmacyId, pharmacyId), eq(table.medicineId, m.medicineId))),
+      ),
+    );
     canDelete = history.every((h) => !h);
   }
 

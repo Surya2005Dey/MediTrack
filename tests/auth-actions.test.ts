@@ -2,8 +2,9 @@ import { cookieJar } from "./next-runtime";
 import bcrypt from "bcryptjs";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { login, logout, register, startDemo } from "@/app/(auth)/actions";
+import { eq } from "drizzle-orm";
+import { pharmacies, users } from "@/db/schema";
 import { getCurrentUser } from "@/lib/auth";
-import { Pharmacy, User } from "@/models";
 import {
   COOKIE,
   form,
@@ -15,7 +16,7 @@ import {
   uniqueEmail,
   type Tenant,
 } from "./app-helpers";
-import { setupDb, teardownDb } from "./helpers";
+import { count, pharmacyById, setupDb, teardownDb, userByEmail } from "./helpers";
 
 let tenant: Tenant;
 
@@ -51,14 +52,14 @@ describe("register", () => {
     );
     expect(url).toBe("/dashboard");
 
-    const user = await User.findOne({ email: email.toLowerCase() }).lean();
+    const user = await userByEmail(email.toLowerCase());
     expect(user).toMatchObject({ role: "owner", active: true, sessionVersion: 0 });
-    expect(user!.passwordHash).not.toContain("a-long-password");
-    expect(await bcrypt.compare("a-long-password", user!.passwordHash)).toBe(true);
-    const pharmacy = await Pharmacy.findById(user!.pharmacyId).lean();
+    expect(user.passwordHash).not.toContain("a-long-password");
+    expect(await bcrypt.compare("a-long-password", user.passwordHash)).toBe(true);
+    const pharmacy = await pharmacyById(user.pharmacyId);
     expect(pharmacy).toMatchObject({ name: "Corner Chemist", currency: "BDT", isDemo: false });
 
-    expect((await getCurrentUser())?.userId).toBe(String(user!._id));
+    expect((await getCurrentUser())?.userId).toBe(user.id);
     expect(cookieJar.get(COOKIE)?.options).toMatchObject({
       httpOnly: true,
       sameSite: "lax",
@@ -70,8 +71,8 @@ describe("register", () => {
   it("falls back to Asia/Kolkata for an unknown timezone", async () => {
     const email = uniqueEmail("tz");
     await redirectOf(register({}, signUp({ email, timezone: "Mars/Olympus" })));
-    const user = await User.findOne({ email }).lean();
-    expect((await Pharmacy.findById(user!.pharmacyId).lean())?.timezone).toBe("Asia/Kolkata");
+    const user = await userByEmail(email);
+    expect((await pharmacyById(user.pharmacyId)).timezone).toBe("Asia/Kolkata");
   });
 
   it("ignores role, pharmacyId and isDemo smuggled into the form", async () => {
@@ -79,10 +80,10 @@ describe("register", () => {
     await redirectOf(
       register({}, signUp({ email, role: "staff", pharmacyId: tenant.pharmacyId, isDemo: "true" })),
     );
-    const user = await User.findOne({ email }).lean();
-    expect(user!.role).toBe("owner");
-    expect(String(user!.pharmacyId)).not.toBe(tenant.pharmacyId);
-    expect((await Pharmacy.findById(user!.pharmacyId).lean())?.isDemo).toBe(false);
+    const user = await userByEmail(email);
+    expect(user.role).toBe("owner");
+    expect(user.pharmacyId).not.toBe(tenant.pharmacyId);
+    expect((await pharmacyById(user.pharmacyId)).isDemo).toBe(false);
   });
 
   it.each([
@@ -93,31 +94,31 @@ describe("register", () => {
     ["over-long password", { password: "x".repeat(73) }, /^password:/],
     ["unknown currency", { currency: "XXX" }, /^currency:/],
   ])("rejects a %s without writing anything", async (_label, changes, message) => {
-    const before = [await Pharmacy.countDocuments(), await User.countDocuments()];
+    const before = [await count(pharmacies), await count(users)];
     const state = await register({}, signUp(changes));
     expect(state.error).toMatch(message);
-    expect([await Pharmacy.countDocuments(), await User.countDocuments()]).toEqual(before);
+    expect([await count(pharmacies), await count(users)]).toEqual(before);
     expect(cookieJar.size).toBe(0);
   });
 
   it("refuses an email that is already used, in any letter case", async () => {
-    const pharmacies = await Pharmacy.countDocuments();
+    const before = await count(pharmacies);
     const state = await register({}, signUp({ email: tenant.owner.email.toUpperCase() }));
     expect(state).toEqual({ error: "This email is already registered." });
-    expect(await Pharmacy.countDocuments()).toBe(pharmacies);
+    expect(await count(pharmacies)).toBe(before);
     expect(cookieJar.size).toBe(0);
   });
 
   it("leaves no orphan pharmacy when two sign-ups use one email at once", async () => {
     const email = uniqueEmail("race");
-    const pharmacies = await Pharmacy.countDocuments();
+    const before = await count(pharmacies);
     const results = await Promise.allSettled(
       Array.from({ length: 4 }, () => register({}, signUp({ email }))),
     );
     // the winner redirects (a rejection here), the others get an error state
     expect(results.filter((r) => r.status === "rejected")).toHaveLength(1);
-    expect(await User.countDocuments({ email })).toBe(1);
-    expect(await Pharmacy.countDocuments()).toBe(pharmacies + 1);
+    expect(await count(users, eq(users.email, email))).toBe(1);
+    expect(await count(pharmacies)).toBe(before + 1);
   });
 
   it("does not ignore the end of a long non-Latin password", async () => {
@@ -215,11 +216,11 @@ describe("login rate limit", () => {
 
 describe("demo and logout", () => {
   it("refuses the demo when it is turned off", async () => {
-    const users = await User.countDocuments();
+    const before = await count(users);
     expect(await startDemo({}, form({ role: "owner" }))).toEqual({
       error: "The demo is turned off.",
     });
-    expect(await User.countDocuments()).toBe(users);
+    expect(await count(users)).toBe(before);
   });
 
   it.each([

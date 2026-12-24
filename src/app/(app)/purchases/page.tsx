@@ -1,11 +1,19 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { Types } from "mongoose";
+import { asc, desc, eq } from "drizzle-orm";
 import { Package, Pill } from "lucide-react";
 import { EmptyState, PageHeader, SectionHeader } from "@/components/ui";
+import { withPurchaseLines } from "@/db/lines";
+import {
+  batches,
+  medicines as medicineRows,
+  purchaseLines,
+  purchases as purchaseRows,
+  suppliers as supplierRows,
+} from "@/db/schema";
 import { requireUser } from "@/lib/auth";
+import { db } from "@/lib/db";
 import { formatDate, formatDateTime, formatMoney, todayIn, toDateInput } from "@/lib/format";
-import { Batch, Medicine, Purchase, Supplier } from "@/models";
 import { PurchaseForm, type MedicineOption } from "./purchase-form";
 
 export const metadata: Metadata = { title: "Stock in" };
@@ -22,39 +30,53 @@ export default async function PurchasesPage({
   const { currency, timezone } = user.pharmacy;
 
   const [medicines, suppliers, latest, purchases, newestBatches] = await Promise.all([
-    Medicine.find({ pharmacyId }).sort({ name: 1 }).lean(),
-    Supplier.find({ pharmacyId }).sort({ name: 1 }).lean(),
+    db()
+      .select()
+      .from(medicineRows)
+      .where(eq(medicineRows.pharmacyId, pharmacyId))
+      .orderBy(asc(medicineRows.name)),
+    db()
+      .select()
+      .from(supplierRows)
+      .where(eq(supplierRows.pharmacyId, pharmacyId))
+      .orderBy(asc(supplierRows.name)),
     // the last stock-in line of each medicine, to prefill prices and supplier
-    Purchase.aggregate<{
-      _id: Types.ObjectId;
-      costPrice: number;
-      sellPrice: number;
-      supplierId?: Types.ObjectId;
-    }>([
-      { $match: { pharmacyId: new Types.ObjectId(pharmacyId) } },
-      { $sort: { createdAt: -1 } },
-      { $unwind: "$lines" },
-      {
-        $group: {
-          _id: "$lines.medicineId",
-          costPrice: { $first: "$lines.costPrice" },
-          sellPrice: { $first: "$lines.sellPrice" },
-          supplierId: { $first: "$supplierId" },
-        },
-      },
-    ]),
-    Purchase.find({ pharmacyId }).sort({ createdAt: -1 }).limit(20).lean(),
-    Batch.find({ pharmacyId }).sort({ createdAt: 1 }).lean(),
+    db()
+      .selectDistinctOn([purchaseLines.medicineId], {
+        medicineId: purchaseLines.medicineId,
+        costPrice: purchaseLines.costPrice,
+        sellPrice: purchaseLines.sellPrice,
+        supplierId: purchaseRows.supplierId,
+      })
+      .from(purchaseLines)
+      .innerJoin(purchaseRows, eq(purchaseRows.id, purchaseLines.purchaseId))
+      .where(eq(purchaseLines.pharmacyId, pharmacyId))
+      .orderBy(asc(purchaseLines.medicineId), desc(purchaseRows.createdAt), asc(purchaseLines.lineNo)),
+    db()
+      .select()
+      .from(purchaseRows)
+      .where(eq(purchaseRows.pharmacyId, pharmacyId))
+      .orderBy(desc(purchaseRows.createdAt))
+      .limit(20)
+      .then((rows) => withPurchaseLines(pharmacyId, rows)),
+    db()
+      .select()
+      .from(batches)
+      .where(eq(batches.pharmacyId, pharmacyId))
+      .orderBy(asc(batches.createdAt)),
   ]);
 
-  const latestById = new Map<string, { costPrice: number; sellPrice: number; supplierId?: Types.ObjectId }>([
-    ...newestBatches.map((b) => [String(b.medicineId), b] as const),
-    ...latest.map((l) => [String(l._id), l] as const),
+  const latestById = new Map<
+    string,
+    { costPrice: number; sellPrice: number; supplierId: string | null }
+  >([
+    ...newestBatches.map((b) => [b.medicineId, b] as const),
+    ...latest.map((l) => [l.medicineId, l] as const),
   ]);
   const options: MedicineOption[] = medicines.map((m) => {
-    const last = latestById.get(String(m._id));
+    const last = latestById.get(m.id);
     return {
-      id: String(m._id),
+      id: m.id,
       name: m.name,
       unit: m.unit,
       lastSell: last ? (last.sellPrice / 100).toFixed(2) : undefined,
@@ -64,7 +86,7 @@ export default async function PurchasesPage({
 
   const prefill =
     typeof medicine === "string" && options.some((o) => o.id === medicine) ? medicine : "";
-  const prefillSupplier = prefill ? String(latestById.get(prefill)?.supplierId ?? "") : "";
+  const prefillSupplier = prefill ? (latestById.get(prefill)?.supplierId ?? "") : "";
 
   return (
     <>
@@ -84,11 +106,11 @@ export default async function PurchasesPage({
           <PurchaseForm
             key={prefill || "blank"}
             medicines={options}
-            suppliers={suppliers.map((s) => ({ id: String(s._id), name: s.name }))}
+            suppliers={suppliers.map((s) => ({ id: s.id, name: s.name }))}
             minExpiry={toDateInput(todayIn(timezone))}
             initialMedicineId={prefill}
             initialSupplierId={
-              suppliers.some((s) => String(s._id) === prefillSupplier) ? prefillSupplier : ""
+              suppliers.some((s) => s.id === prefillSupplier) ? prefillSupplier : ""
             }
           />
           <p className="mt-3 text-sm text-slate-500">
@@ -121,7 +143,7 @@ export default async function PurchasesPage({
             </thead>
             <tbody>
               {purchases.map((p) => (
-                <tr key={String(p._id)}>
+                <tr key={p.id}>
                   <td className="whitespace-nowrap">{formatDateTime(p.createdAt, timezone)}</td>
                   <td>{p.supplierName ?? "—"}</td>
                   <td>{p.invoiceNo ?? "—"}</td>

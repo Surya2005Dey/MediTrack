@@ -9,7 +9,16 @@ import {
 } from "@/app/(app)/inventory/actions";
 import { receive, type PurchaseForm } from "@/app/(app)/purchases/actions";
 import { sellAction } from "@/app/(app)/sales/actions";
-import { Adjustment, Batch, Medicine, Notification, Purchase, Sale } from "@/models";
+import { asc, eq } from "drizzle-orm";
+import {
+  adjustments,
+  batches,
+  medicines,
+  notifications,
+  purchases,
+  sales,
+} from "@/db/schema";
+import { db } from "@/lib/db";
 import { adjustStock, createSale } from "@/services/stock";
 import {
   form,
@@ -20,7 +29,10 @@ import {
   type Tenant,
 } from "./app-helpers";
 import {
+  adjustmentsOf,
+  batchesOf,
   batchId,
+  count,
   dateIn,
   line,
   makeMedicine,
@@ -34,6 +46,22 @@ import {
 
 let a: Tenant;
 let b: Tenant;
+
+const medicinesOf = (t: Tenant) =>
+  db()
+    .select()
+    .from(medicines)
+    .where(eq(medicines.pharmacyId, t.pharmacyId))
+    .orderBy(asc(medicines.createdAt));
+const medicineCount = (t: Tenant) => count(medicines, eq(medicines.pharmacyId, t.pharmacyId));
+const medicineById = async (id: string) =>
+  (await db().select().from(medicines).where(eq(medicines.id, id)))[0];
+const purchasesOf = (t: Tenant) =>
+  db()
+    .select()
+    .from(purchases)
+    .where(eq(purchases.pharmacyId, t.pharmacyId))
+    .orderBy(asc(purchases.createdAt));
 
 beforeAll(setupDb);
 afterAll(teardownDb);
@@ -59,9 +87,9 @@ describe("createMedicine", () => {
     await signInAs(a[role]);
     const state = await createMedicine({}, fields({ pharmacyId: b.pharmacyId, name: "  Dolo 650 " }));
     expect(state).toMatchObject({ ok: true, message: expect.stringContaining("Dolo 650 added") });
-    const [saved] = await Medicine.find({ pharmacyId: a.pharmacyId }).lean();
+    const [saved] = await medicinesOf(a);
     expect(saved).toMatchObject({ name: "Dolo 650", reorderLevel: 20, shelf: "A1" });
-    expect(await Medicine.countDocuments({ pharmacyId: b.pharmacyId })).toBe(0);
+    expect(await medicineCount(b)).toBe(0);
     expect(revalidated).toContainEqual(["/", "layout"]);
   });
 
@@ -76,7 +104,7 @@ describe("createMedicine", () => {
     await signInAs(a.owner);
     const state = await createMedicine({}, fields(changes));
     expect(state.error).toMatch(message);
-    expect(await Medicine.countDocuments({ pharmacyId: a.pharmacyId })).toBe(0);
+    expect(await medicineCount(a)).toBe(0);
   });
 
   it("keeps names unique per pharmacy, ignoring case", async () => {
@@ -96,7 +124,7 @@ describe("createMedicine", () => {
         createMedicine({}, fields({ name })),
       ),
     );
-    expect(await Medicine.countDocuments({ pharmacyId: a.pharmacyId })).toBe(1);
+    expect(await medicineCount(a)).toBe(1);
   });
 });
 
@@ -112,7 +140,7 @@ describe("updateMedicine", () => {
   it("saves changes, including a change of letter case in its own name", async () => {
     const state = await updateMedicine({}, fields({ medicineId: mine, name: "DOLO 650", shelf: "Z9" }));
     expect(state).toEqual({ ok: true, message: "Saved." });
-    expect(await Medicine.findById(mine).lean()).toMatchObject({ name: "DOLO 650", shelf: "Z9" });
+    expect(await medicineById(mine)).toMatchObject({ name: "DOLO 650", shelf: "Z9" });
   });
 
   it("cannot edit another pharmacy's medicine", async () => {
@@ -140,7 +168,7 @@ describe("deleteMedicine", () => {
   it("deletes an unused medicine with its empty batches and alerts", async () => {
     const med = await makeMedicine(a, "Unused");
     const keep = await makeMedicine(a, "Keep");
-    await Batch.create({
+    await db().insert(batches).values({
       pharmacyId: a.pharmacyId,
       medicineId: med,
       batchNo: "EMPTY",
@@ -149,7 +177,7 @@ describe("deleteMedicine", () => {
       costPrice: 1,
       sellPrice: 2,
     });
-    await Notification.create({
+    await db().insert(notifications).values({
       pharmacyId: a.pharmacyId,
       key: `out_of_stock:${med}`,
       type: "low_stock",
@@ -159,9 +187,9 @@ describe("deleteMedicine", () => {
     });
     await signInAs(a.owner);
     expect(await redirectOf(remove(med))).toBe("/inventory");
-    expect((await Medicine.find({ pharmacyId: a.pharmacyId }).lean()).map((m) => String(m._id))).toEqual([keep]);
-    expect(await Batch.countDocuments({ pharmacyId: a.pharmacyId })).toBe(0);
-    expect(await Notification.countDocuments({ pharmacyId: a.pharmacyId })).toBe(0);
+    expect((await medicinesOf(a)).map((m) => m.id)).toEqual([keep]);
+    expect(await batchesOf(a)).toHaveLength(0);
+    expect(await count(notifications, eq(notifications.pharmacyId, a.pharmacyId))).toBe(0);
   });
 
   const refusal = "This medicine has stock or history, so it cannot be deleted.";
@@ -182,13 +210,32 @@ describe("deleteMedicine", () => {
     else
       await adjustStock(a, { batchId: await batchId(a, "H1"), quantity: 2, reason: "damaged" });
     // leave only the kind of history under test
-    if (kind !== "purchase") await Purchase.deleteMany({ pharmacyId: a.pharmacyId });
-    if (kind !== "adjustment") await Adjustment.deleteMany({ pharmacyId: a.pharmacyId });
+    if (kind !== "purchase")
+      await db().delete(purchases).where(eq(purchases.pharmacyId, a.pharmacyId));
+    if (kind !== "adjustment")
+      await db().delete(adjustments).where(eq(adjustments.pharmacyId, a.pharmacyId));
 
     await signInAs(a.owner);
     const before = await snapshot();
     expect(await remove(med)).toEqual({ error: refusal });
     expect(await snapshot()).toBe(before);
+  });
+
+  it("never leaves stock behind when a delivery arrives during the delete", async () => {
+    await signInAs(a.owner);
+    for (let round = 0; round < 5; round++) {
+      const med = await makeMedicine(a, `Race ${round}`);
+      const [delivery] = await Promise.allSettled([
+        stockUp(a, line(med, `R${round}`, 100, 5)),
+        remove(med),
+      ]);
+      const stock = await count(batches, eq(batches.medicineId, med));
+      // either the delivery got in first and the medicine stays, or the medicine went first
+      expect(await count(medicines, eq(medicines.id, med))).toBe(
+        delivery.status === "fulfilled" ? 1 : 0,
+      );
+      expect(stock).toBe(delivery.status === "fulfilled" ? 1 : 0);
+    }
   });
 
   it("cannot delete another pharmacy's medicine, or a bad id", async () => {
@@ -220,14 +267,14 @@ describe("adjustBatch", () => {
   it("removes units and records who did it", async () => {
     expect(await adjust({ note: "  dropped  " })).toEqual({ ok: true, message: "Stock updated." });
     expect(await quantities(a)).toEqual({ A1: 7 });
-    const [record] = await Adjustment.find({ pharmacyId: a.pharmacyId }).lean();
+    const [record] = await adjustmentsOf(a);
     expect(record).toMatchObject({
       quantity: 3,
       value: 300,
       note: "dropped",
       createdByName: a.owner.name,
     });
-    expect(String(record.createdBy)).toBe(a.owner.id);
+    expect(record.createdBy).toBe(a.owner.id);
   });
 
   it.each([
@@ -278,9 +325,9 @@ describe("receive (stock-in)", () => {
 
   it("lets staff receive stock and converts prices to minor units", async () => {
     expect(await send()).toEqual({ ok: true, message: "Stock received: 1 line added." });
-    const [batch] = await Batch.find({ pharmacyId: a.pharmacyId }).lean();
+    const [batch] = await batchesOf(a);
     expect(batch).toMatchObject({ batchNo: "R1", quantity: 10, costPrice: 1250, sellPrice: 1500 });
-    const [purchase] = await Purchase.find({ pharmacyId: a.pharmacyId }).lean();
+    const [purchase] = await purchasesOf(a);
     expect(purchase).toMatchObject({
       invoiceNo: "INV-7",
       totalCost: 12500,
@@ -357,7 +404,7 @@ describe("sellAction", () => {
     const result = await sellAction(forged);
     expect(result).toMatchObject({ ok: true, billNo: 1, totalAmount: 300 });
     const [sale] = await salesOf(a);
-    expect(String(sale._id)).toBe(result.ok && result.saleId);
+    expect(sale.id).toBe(result.ok && result.saleId);
     expect(sale).toMatchObject({ customerName: "Ravi", createdByName: a.staff.name });
     expect(await quantities(a)).toEqual({ A1: 3 });
     expect(await salesOf(b)).toHaveLength(0);
@@ -372,7 +419,7 @@ describe("sellAction", () => {
     const result = await sellAction({ lines: lines.map((l) => ({ medicineId: med, ...l })) });
     expect(result).toMatchObject({ ok: false, error: expect.stringMatching(message) });
     expect(await quantities(a)).toEqual({ A1: 5 });
-    expect(await Sale.countDocuments({ pharmacyId: a.pharmacyId })).toBe(0);
+    expect(await count(sales, eq(sales.pharmacyId, a.pharmacyId))).toBe(0);
   });
 
   it("cannot sell another pharmacy's medicine", async () => {

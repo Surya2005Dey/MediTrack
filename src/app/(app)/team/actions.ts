@@ -2,23 +2,20 @@
 
 import { randomBytes } from "node:crypto";
 import bcrypt from "bcryptjs";
+import { and, asc, eq, sql } from "drizzle-orm";
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
+import { users } from "@/db/schema";
 import { requireOwner } from "@/lib/auth";
+import { db, inTransaction } from "@/lib/db";
 import { AppError, toActionError, type ActionState } from "@/lib/errors";
-import { User } from "@/models";
+import { idSchema } from "@/lib/ids";
 
 const memberSchema = z.object({
   name: z.string().trim().min(2, "Enter the person's name").max(80),
   email: z.email("Enter a valid email").max(200),
   role: z.enum(["staff", "owner"]),
 });
-
-// lower-cased so that it compares equal to the signed-in id however it was typed
-const idSchema = z
-  .string()
-  .regex(/^[a-f0-9]{24}$/i, "Invalid id")
-  .transform((v) => v.toLowerCase());
 
 /** 12 readable characters, about 72 bits of randomness */
 const temporaryPassword = () => randomBytes(9).toString("base64url");
@@ -30,10 +27,11 @@ export async function addMember(_: ActionState, formData: FormData): Promise<Act
     if (owner.pharmacy.isDemo) throw new AppError("Adding people is turned off in the demo.");
     const data = memberSchema.parse(Object.fromEntries(formData));
     const email = data.email.toLowerCase();
-    if (await User.exists({ email })) throw new AppError("This email is already registered.");
+    const [taken] = await db().select({ id: users.id }).from(users).where(eq(users.email, email));
+    if (taken) throw new AppError("This email is already registered.");
 
     const password = temporaryPassword();
-    await User.create({
+    await db().insert(users).values({
       pharmacyId: owner.pharmacyId,
       name: data.name,
       email,
@@ -57,27 +55,36 @@ export async function setMemberActive(_: ActionState, formData: FormData): Promi
     const active = formData.get("active") === "true";
     if (userId === owner.userId) throw new AppError("You cannot disable your own account.");
 
-    const member = await User.findOneAndUpdate(
-      { _id: userId, pharmacyId: owner.pharmacyId },
-      // disabling also ends their sessions, so enabling later does not bring old ones back
-      active
-        ? { active }
-        : { active, $inc: { sessionVersion: 1 }, $unset: { resetTokenHash: 1, resetExpires: 1 } },
-    ).lean();
-    if (!member) throw new AppError("Team member not found.");
+    await inTransaction(async (tx) => {
+      // The owners are locked first, so two of them cannot disable each other at the same
+      // moment: the second one waits, then sees that the first is already disabled.
+      const owners = await tx
+        .select({ id: users.id, active: users.active })
+        .from(users)
+        .where(and(eq(users.pharmacyId, owner.pharmacyId), eq(users.role, "owner")))
+        .orderBy(asc(users.id))
+        .for("update");
 
-    // two owners could disable each other at the same moment: never leave zero owners
-    if (!active && member.role === "owner") {
-      const owners = await User.countDocuments({
-        pharmacyId: owner.pharmacyId,
-        role: "owner",
-        active: true,
-      });
-      if (owners === 0) {
-        await User.updateOne({ _id: userId, pharmacyId: owner.pharmacyId }, { active: true });
+      const [member] = await tx
+        .update(users)
+        // disabling also ends their sessions, so enabling later does not bring old ones back
+        .set(
+          active
+            ? { active }
+            : {
+                active,
+                sessionVersion: sql`${users.sessionVersion} + 1`,
+                resetTokenHash: null,
+                resetExpires: null,
+              },
+        )
+        .where(and(eq(users.id, userId), eq(users.pharmacyId, owner.pharmacyId)))
+        .returning({ role: users.role });
+      if (!member) throw new AppError("Team member not found.");
+
+      if (!active && member.role === "owner" && !owners.some((o) => o.active && o.id !== userId))
         throw new AppError("A pharmacy needs at least one active owner.");
-      }
-    }
+    });
     revalidatePath("/team");
     return { ok: true };
   } catch (err) {
@@ -97,15 +104,17 @@ export async function resetMemberPassword(
       throw new AppError("Change your own password from your account page.");
 
     const password = temporaryPassword();
-    const res = await User.updateOne(
-      { _id: userId, pharmacyId: owner.pharmacyId },
-      {
+    const changed = await db()
+      .update(users)
+      .set({
         passwordHash: await bcrypt.hash(password, 12),
-        $inc: { sessionVersion: 1 },
-        $unset: { resetTokenHash: 1, resetExpires: 1 },
-      },
-    );
-    if (res.matchedCount !== 1) throw new AppError("Team member not found.");
+        sessionVersion: sql`${users.sessionVersion} + 1`,
+        resetTokenHash: null,
+        resetExpires: null,
+      })
+      .where(and(eq(users.id, userId), eq(users.pharmacyId, owner.pharmacyId)))
+      .returning({ id: users.id });
+    if (changed.length !== 1) throw new AppError("Team member not found.");
     return { ok: true, message: `New password: ${password} (shown only once).` };
   } catch (err) {
     return toActionError(err);

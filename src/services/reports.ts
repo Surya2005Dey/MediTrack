@@ -2,11 +2,12 @@
  * Builds report tables. Output format (CSV or PDF) is decided by the caller.
  * Owner-only data: the caller must check the role. pharmacyId comes from the session.
  */
-import { Types } from "mongoose";
-import { connectDb } from "@/lib/db";
+import { and, asc, eq, gte, lt } from "drizzle-orm";
+import { withPurchaseLines, withSaleLines } from "@/db/lines";
+import { adjustments as adjustmentRows, purchases as purchaseRows, sales as saleRows, type AdjustmentReason } from "@/db/schema";
+import { db } from "@/lib/db";
 import { addDays, formatDate, parseDateOnly, toDateInput, todayIn } from "@/lib/format";
 import { getInsights } from "@/services/insights";
-import { Adjustment, Purchase, Sale, type AdjustmentReason } from "@/models";
 
 export const REPORTS = {
   stock: { title: "Stock report", description: "Every batch on the shelf with its value.", ranged: false },
@@ -94,12 +95,11 @@ export async function buildReport(
   pharmacy: { pharmacyId: string; timezone: string; expiryAlertDays: number },
   range: DateRange,
 ): Promise<Report> {
-  await connectDb();
-  const pharmacyId = new Types.ObjectId(pharmacy.pharmacyId);
-  const createdAt = {
-    $gte: startOfDayIn(range.from, pharmacy.timezone),
-    $lt: startOfDayIn(toDateInput(addDays(parseDateOnly(range.to), 1)), pharmacy.timezone),
-  };
+  const { pharmacyId } = pharmacy;
+  const from = startOfDayIn(range.from, pharmacy.timezone);
+  const until = startOfDayIn(toDateInput(addDays(parseDateOnly(range.to), 1)), pharmacy.timezone);
+  const inRange = (table: typeof saleRows | typeof purchaseRows | typeof adjustmentRows) =>
+    and(eq(table.pharmacyId, pharmacyId), gte(table.createdAt, from), lt(table.createdAt, until));
   const day = (date: Date) => toDateInput(todayIn(pharmacy.timezone, date));
 
   switch (type) {
@@ -189,7 +189,10 @@ export async function buildReport(
     }
 
     case "sales": {
-      const sales = await Sale.find({ pharmacyId, createdAt }).sort({ createdAt: 1 }).lean();
+      const sales = await withSaleLines(
+        pharmacyId,
+        await db().select().from(saleRows).where(inRange(saleRows)).orderBy(asc(saleRows.createdAt)),
+      );
       let revenue = 0;
       let cost = 0;
       const rows: Cell[][] = sales.flatMap((s) =>
@@ -226,7 +229,14 @@ export async function buildReport(
     }
 
     case "purchases": {
-      const purchases = await Purchase.find({ pharmacyId, createdAt }).sort({ createdAt: 1 }).lean();
+      const purchases = await withPurchaseLines(
+        pharmacyId,
+        await db()
+          .select()
+          .from(purchaseRows)
+          .where(inRange(purchaseRows))
+          .orderBy(asc(purchaseRows.createdAt)),
+      );
       let total = 0;
       const rows: Cell[][] = purchases.flatMap((p) =>
         p.lines.map((l) => {
@@ -256,7 +266,11 @@ export async function buildReport(
     }
 
     case "losses": {
-      const adjustments = await Adjustment.find({ pharmacyId, createdAt }).sort({ createdAt: 1 }).lean();
+      const adjustments = await db()
+        .select()
+        .from(adjustmentRows)
+        .where(inRange(adjustmentRows))
+        .orderBy(asc(adjustmentRows.createdAt));
       const totals: Record<AdjustmentReason, number> = {
         supplier_return: 0,
         expired: 0,

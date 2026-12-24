@@ -1,8 +1,8 @@
 /* Owner-only figures: they include cost and profit. Money is in minor units. */
-import { Types } from "mongoose";
-import { connectDb } from "@/lib/db";
+import { and, asc, desc, eq, gte, inArray, sql } from "drizzle-orm";
+import { adjustments as adjustmentRows, saleLines, sales as saleRows } from "@/db/schema";
+import { db } from "@/lib/db";
 import { addDays, todayIn, toDateInput } from "@/lib/format";
-import { Adjustment, Sale } from "@/models";
 import type { Insights } from "@/services/insights";
 
 export const SALES_DAYS = 30;
@@ -58,8 +58,6 @@ export function expiryBuckets(insights: Insights): ExpiryBucket[] {
 }
 
 export async function getAnalytics(pharmacyId: string, timeZone: string) {
-  await connectDb();
-  const tenantId = new Types.ObjectId(pharmacyId);
   const today = todayIn(timeZone);
 
   const firstDay = addDays(today, -(SALES_DAYS - 1));
@@ -73,63 +71,58 @@ export async function getAnalytics(pharmacyId: string, timeZone: string) {
   const salesSince = addDays(firstDay, -1);
   const lossSince = addDays(months[0].date, -1);
 
+  // the date or month an instant falls on where the pharmacy is
+  const localDay = sql<string>`to_char(${saleRows.createdAt} at time zone ${timeZone}, 'YYYY-MM-DD')`;
+  const localMonth = sql<string>`to_char(${adjustmentRows.createdAt} at time zone ${timeZone}, 'YYYY-MM')`;
+  const revenue = sql`sum(${saleLines.quantity}::bigint * ${saleLines.sellPrice})`.mapWith(Number);
+  const firstName = sql<string>`(array_agg(${saleLines.medicineName} order by ${saleRows.createdAt}))[1]`;
+
   const [daily, losses, top] = await Promise.all([
-    Sale.aggregate<{ _id: string; sales: number; cost: number }>([
-      { $match: { pharmacyId: tenantId, createdAt: { $gte: salesSince } } },
-      {
-        $group: {
-          _id: { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: timeZone } },
-          sales: { $sum: "$totalAmount" },
-          cost: { $sum: "$totalCost" },
-        },
-      },
-    ]),
-    Adjustment.aggregate<{ _id: { month: string; reason: string }; value: number }>([
-      {
-        $match: {
-          pharmacyId: tenantId,
-          createdAt: { $gte: lossSince },
-          reason: { $in: ["expired", "damaged", "supplier_return"] },
-        },
-      },
-      {
-        $group: {
-          _id: {
-            month: { $dateToString: { format: "%Y-%m", date: "$createdAt", timezone: timeZone } },
-            reason: "$reason",
-          },
-          value: { $sum: "$value" },
-        },
-      },
-    ]),
-    Sale.aggregate<TopSeller>([
-      { $match: { pharmacyId: tenantId, createdAt: { $gte: salesSince } } },
-      {
-        $match: {
-          $expr: {
-            $gte: [
-              { $dateToString: { format: "%Y-%m-%d", date: "$createdAt", timezone: timeZone } },
-              toDateInput(firstDay),
-            ],
-          },
-        },
-      },
-      { $unwind: "$lines" },
-      {
-        $group: {
-          _id: "$lines.medicineId",
-          name: { $first: "$lines.medicineName" },
-          units: { $sum: "$lines.quantity" },
-          revenue: { $sum: { $multiply: ["$lines.quantity", "$lines.sellPrice"] } },
-        },
-      },
-      { $sort: { revenue: -1, name: 1 } },
-      { $limit: 7 },
-      { $project: { _id: 0, name: 1, units: 1, revenue: 1 } },
-    ]),
+    db()
+      .select({
+        day: localDay,
+        sales: sql`sum(${saleRows.totalAmount})`.mapWith(Number),
+        cost: sql`sum(${saleRows.totalCost})`.mapWith(Number),
+      })
+      .from(saleRows)
+      .where(and(eq(saleRows.pharmacyId, pharmacyId), gte(saleRows.createdAt, salesSince)))
+      .groupBy(sql`1`),
+    db()
+      .select({
+        month: localMonth,
+        reason: adjustmentRows.reason,
+        value: sql`sum(${adjustmentRows.value})`.mapWith(Number),
+      })
+      .from(adjustmentRows)
+      .where(
+        and(
+          eq(adjustmentRows.pharmacyId, pharmacyId),
+          gte(adjustmentRows.createdAt, lossSince),
+          inArray(adjustmentRows.reason, ["expired", "damaged", "supplier_return"]),
+        ),
+      )
+      .groupBy(sql`1`, adjustmentRows.reason),
+    db()
+      .select({
+        name: firstName,
+        units: sql`sum(${saleLines.quantity})`.mapWith(Number),
+        revenue,
+      })
+      .from(saleLines)
+      .innerJoin(saleRows, eq(saleRows.id, saleLines.saleId))
+      .where(
+        and(
+          eq(saleLines.pharmacyId, pharmacyId),
+          gte(saleRows.createdAt, salesSince),
+          sql`${localDay} >= ${toDateInput(firstDay)}`,
+        ),
+      )
+      .groupBy(saleLines.medicineId)
+      .orderBy(desc(revenue), asc(firstName))
+      .limit(7),
   ]);
 
-  const byDay = new Map(daily.map((d) => [d._id, d]));
+  const byDay = new Map(daily.map((d) => [d.day, d]));
   const sales: DailySales[] = Array.from({ length: SALES_DAYS }, (_, i) => {
     const date = addDays(firstDay, i);
     const row = byDay.get(toDateInput(date));
@@ -141,9 +134,9 @@ export async function getAnalytics(pharmacyId: string, timeZone: string) {
   });
 
   const adjustments: MonthlyLoss[] = months.map(({ key, date }) => {
-    const rows = losses.filter((l) => l._id.month === key);
+    const rows = losses.filter((l) => l.month === key);
     const sum = (match: (reason: string) => boolean) =>
-      rows.reduce((n, l) => n + (match(l._id.reason) ? l.value : 0), 0);
+      rows.reduce((n, l) => n + (match(l.reason) ? l.value : 0), 0);
     return {
       label: monthLabel.format(date),
       writtenOff: sum((r) => r !== "supplier_return"),

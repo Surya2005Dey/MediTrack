@@ -3,9 +3,12 @@ import "./next-runtime";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { checkNow, markAllRead, markRead } from "@/app/(app)/alerts/actions";
 import { GET } from "@/app/api/cron/daily/route";
-import { Batch, Notification, Pharmacy } from "@/models";
+import { and, eq } from "drizzle-orm";
+import { batches, notifications, pharmacies } from "@/db/schema";
+import { db } from "@/lib/db";
 import { form, makeTenant, makeUser, signInAs, signOut, snapshot, type Tenant } from "./app-helpers";
 import {
+  count,
   expireBatch,
   line,
   makeMedicine,
@@ -18,7 +21,7 @@ beforeAll(setupDb);
 afterAll(teardownDb);
 
 /** A pharmacy with one expired batch and one out-of-stock medicine. */
-async function troubled(label: string, extra: Record<string, unknown> = {}) {
+async function troubled(label: string, extra: Partial<typeof pharmacies.$inferInsert> = {}) {
   const tenant = await makeTenant(label, extra);
   const med = await makeMedicine(tenant, `${label} syrup`);
   await makeMedicine(tenant, `${label} tablets`, 10);
@@ -27,7 +30,10 @@ async function troubled(label: string, extra: Record<string, unknown> = {}) {
   return tenant;
 }
 
-const alertsOf = (t: Tenant) => Notification.find({ pharmacyId: t.pharmacyId }).lean();
+const alertsOf = (t: Tenant) =>
+  db().select().from(notifications).where(eq(notifications.pharmacyId, t.pharmacyId));
+const marked = (t: Tenant, read: boolean) =>
+  count(notifications, and(eq(notifications.pharmacyId, t.pharmacyId), eq(notifications.read, read)));
 
 describe("alert actions", () => {
   let a: Tenant;
@@ -64,18 +70,18 @@ describe("alert actions", () => {
     const [theirs] = await alertsOf(b);
 
     const before = await snapshot();
-    await markRead(form({ id: String(theirs._id) }));
+    await markRead(form({ id: theirs.id }));
     await markRead(form({ id: "not-an-id" }));
     await markRead(new FormData());
     expect(await snapshot()).toBe(before);
 
-    await markRead(form({ id: String(mine._id) }));
-    expect((await Notification.findById(mine._id).lean())?.read).toBe(true);
-    expect(await Notification.countDocuments({ pharmacyId: a.pharmacyId, read: true })).toBe(1);
+    await markRead(form({ id: mine.id }));
+    expect((await alertsOf(a)).find((n) => n.id === mine.id)?.read).toBe(true);
+    expect(await marked(a, true)).toBe(1);
 
     await markAllRead();
-    expect(await Notification.countDocuments({ pharmacyId: a.pharmacyId, read: false })).toBe(0);
-    expect(await Notification.countDocuments({ pharmacyId: b.pharmacyId, read: true })).toBe(0);
+    expect(await marked(a, false)).toBe(0);
+    expect(await marked(b, true)).toBe(0);
   });
 });
 
@@ -124,7 +130,7 @@ describe("GET /api/cron/daily", () => {
     const res = await run(header);
     expect(res.status).toBe(401);
     expect(await res.json()).toEqual({ error: "Unauthorized" });
-    expect(await Notification.countDocuments()).toBe(0);
+    expect(await count(notifications)).toBe(0);
   });
 
   it("is closed when CRON_SECRET is not set", async () => {
@@ -142,11 +148,11 @@ describe("GET /api/cron/daily", () => {
     expect(res.status).toBe(200);
     const totals = await res.json();
     expect(totals).toMatchObject({ pharmacies: 2, resolved: 0, emailed: 0, failed: 0 });
-    expect(totals.created).toBe(await Notification.countDocuments());
+    expect(totals.created).toBe(await count(notifications));
     expect(await alertsOf(demo)).toHaveLength(0);
     expect(mails).toHaveLength(0);
 
-    await Batch.updateMany({ pharmacyId: a.pharmacyId }, { quantity: 0 });
+    await db().update(batches).set({ quantity: 0 }).where(eq(batches.pharmacyId, a.pharmacyId));
     const again = await (await run(`Bearer ${SECRET}`)).json();
     expect(again.resolved).toBeGreaterThan(0);
   });
@@ -168,6 +174,18 @@ describe("GET /api/cron/daily", () => {
     expect(mails).toHaveLength(2);
   });
 
+  it("keeps an alert read when the next check rewrites it", async () => {
+    const a = await troubled("A");
+    await run(`Bearer ${SECRET}`);
+    await db().update(notifications).set({ read: true, title: "old wording" });
+    const totals = await (await run(`Bearer ${SECRET}`)).json();
+    expect(totals.created).toBe(0);
+    for (const alert of await alertsOf(a)) {
+      expect(alert.read).toBe(true);
+      expect(alert.title).not.toBe("old wording");
+    }
+  });
+
   it("still succeeds when the mail provider refuses", async () => {
     mailOn();
     mailStatus = 500;
@@ -180,7 +198,7 @@ describe("GET /api/cron/daily", () => {
 
   it("reports 500 when one pharmacy fails, and still does the others", async () => {
     vi.spyOn(console, "error").mockImplementation(() => {});
-    await Pharmacy.create({ name: "Broken", timezone: "Not/AZone" });
+    await db().insert(pharmacies).values({ name: "Broken", timezone: "Not/AZone" });
     const good = await troubled("Good");
     const res = await run(`Bearer ${SECRET}`);
     expect(res.status).toBe(500);

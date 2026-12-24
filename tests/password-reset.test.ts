@@ -4,10 +4,12 @@ import { login, register, requestPasswordReset, resetPassword } from "@/app/(aut
 import { changeOwnPassword } from "@/app/(app)/account/actions";
 import { resetMemberPassword, setMemberActive } from "@/app/(app)/team/actions";
 import { GET as health } from "@/app/api/health/route";
-import { takeAttempt, throttleKey } from "@/lib/throttle";
-import { User } from "@/models";
+import { eq } from "drizzle-orm";
+import { throttles, users } from "@/db/schema";
+import { db } from "@/lib/db";
+import { removeExpiredAttempts, takeAttempt, throttleKey } from "@/lib/throttle";
 import { isResetTokenValid } from "@/services/password-reset";
-import { setupDb, teardownDb } from "./helpers";
+import { count, setupDb, teardownDb, userById } from "./helpers";
 import {
   currentUserFor,
   form,
@@ -80,10 +82,10 @@ describe("asking for a reset link", () => {
     expect(mails[0].to).toEqual([user.email]);
     expect(mails[0].text).toContain("https://meditrack.example.test/reset-password?token=");
     const token = tokenFrom(mails[0].text);
-    const stored = await User.findById(user.id).lean();
-    expect(stored!.resetTokenHash).toHaveLength(64);
-    expect(stored!.resetTokenHash).not.toContain(token);
-    expect(stored!.resetExpires!.getTime()).toBeGreaterThan(Date.now() + 29 * 60_000);
+    const stored = await userById(user.id);
+    expect(stored.resetTokenHash).toHaveLength(64);
+    expect(stored.resetTokenHash).not.toContain(token);
+    expect(stored.resetExpires!.getTime()).toBeGreaterThan(Date.now() + 29 * 60_000);
   });
 
   it("answers the same for unknown, disabled and demo accounts, and sends nothing", async () => {
@@ -110,7 +112,7 @@ describe("asking for a reset link", () => {
     vi.stubEnv("RESEND_API_KEY", "");
     const user = await person("Offline");
     expect((await ask(user.email)).error).toContain("not set up");
-    expect((await User.findById(user.id).lean())!.resetTokenHash).toBeUndefined();
+    expect((await userById(user.id)).resetTokenHash).toBeNull();
   });
 
   it("prints the link instead when developing without email", async () => {
@@ -157,7 +159,10 @@ describe("using a reset link", () => {
     const token = await linkFor(user.email);
     for (const bad of ["", "x".repeat(43)])
       expect((await redeem(bad)).error).toContain("expired or was already used");
-    await User.updateOne({ _id: user.id }, { resetExpires: new Date(Date.now() - 1000) });
+    await db()
+      .update(users)
+      .set({ resetExpires: new Date(Date.now() - 1000) })
+      .where(eq(users.id, user.id));
     expect(await isResetTokenValid(token)).toBe(false);
     expect((await redeem(token)).error).toContain("expired or was already used");
     expect(await redirectOf(signIn(user.email, PASSWORD))).toBe("/dashboard");
@@ -225,6 +230,16 @@ describe("shared attempt counter", () => {
       Array.from({ length: 30 }, () => takeAttempt(key, 8, 60_000)),
     );
     expect(results.filter(Boolean)).toHaveLength(8);
+  });
+
+  it("is cleared out once its window has passed", async () => {
+    const done = throttleKey("test", uniqueEmail());
+    const running = throttleKey("test", uniqueEmail());
+    await takeAttempt(done, 8, -1000);
+    await takeAttempt(running, 8, 60_000);
+    await removeExpiredAttempts();
+    expect(await count(throttles, eq(throttles.id, done))).toBe(0);
+    expect(await count(throttles, eq(throttles.id, running))).toBe(1);
   });
 });
 
