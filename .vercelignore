@@ -1,0 +1,10 @@
+# never upload local secrets or the local database
+.env*
+.mongo-data
+.next
+node_modules
+.claude
+
+# database backups
+backup/
+dump/
