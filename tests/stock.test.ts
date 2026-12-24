@@ -312,3 +312,21 @@ describe("large shops and tied dates", () => {
     expect(insight.batches.map((b) => b.batchNo)).toEqual(["OLDER", "NEWER"]);
   });
 });
+
+describe("who may reprice stock", () => {
+  it("keeps staff from changing the price of a batch that is already in stock", async () => {
+    const ctx = await makePharmacy("Prices");
+    const med = await makeMedicine(ctx, "Pricedmed");
+    await stockUp(ctx, line(med, "KEPT", 100, 10));
+    const [held] = await batchesOf(ctx);
+    const again = (sellPrice: number) => ({
+      lines: [{ ...line(med, "KEPT", 100, 1), sellPrice }],
+    });
+
+    const staff = { ...ctx, keepPrices: true };
+    await expect(receiveStock(staff, again(1))).rejects.toThrow("Only the owner");
+    await receiveStock(staff, again(held.sellPrice));
+    await receiveStock(ctx, again(held.sellPrice + 100));
+    expect((await batchesOf(ctx))[0].sellPrice).toBe(held.sellPrice + 100);
+  });
+});

@@ -168,7 +168,9 @@ describe("GET /api/cron/daily", () => {
     expect(mails.map((m) => m.to).flat().sort()).toEqual([a.owner.email, second.email].sort());
     expect(mails[0].url).toBe("https://api.resend.com/emails");
     expect(mails[0].subject).toBe(`MediTrack: ${totals.created} new alerts`);
-    expect(mails[0].text).toContain("A syrup has expired");
+    // only counts: nothing a user typed may travel in an email
+    expect(mails[0].text).toContain("Expired stock still on the shelf: 1");
+    expect(mails[0].text).not.toContain("syrup");
 
     expect((await (await run(`Bearer ${SECRET}`)).json()).emailed).toBe(0);
     expect(mails).toHaveLength(2);

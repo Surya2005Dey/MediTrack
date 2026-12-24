@@ -155,7 +155,9 @@ export async function buildReport(
           b.quantity,
           b.atRiskQty,
           money(b.atRiskValue),
-          b.returnBy && !b.expired ? formatDate(b.returnBy) : "",
+          b.returnBy && !b.expired
+            ? `${formatDate(b.returnBy)}${b.daysToReturn! < 0 ? " (passed)" : ""}`
+            : "",
           b.expired ? "Expired" : b.atRiskQty > 0 ? "At risk" : "Expiring soon",
         ];
       });

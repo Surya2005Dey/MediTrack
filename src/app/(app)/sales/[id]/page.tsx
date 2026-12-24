@@ -64,7 +64,7 @@ export default async function BillPage({ params }: { params: Promise<{ id: strin
       <article className="card p-4 wrap-break-word sm:p-8 print:border-0 print:p-0 print:shadow-none">
         <header className="border-b-2 border-slate-900 pb-4 text-center">
           <h1 className="text-2xl font-bold tracking-tight">{pharmacy.name}</h1>
-          {pharmacy.address && <p className="text-sm text-slate-500">{pharmacy.address}</p>}
+          {pharmacy.address && <p className="text-sm whitespace-pre-line text-slate-500">{pharmacy.address}</p>}
           {pharmacy.phone && <p className="text-sm text-slate-500">Phone: {pharmacy.phone}</p>}
         </header>
 

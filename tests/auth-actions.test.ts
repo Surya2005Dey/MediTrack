@@ -87,12 +87,12 @@ describe("register", () => {
   });
 
   it.each([
-    ["short pharmacy name", { pharmacyName: "A" }, /^pharmacyName:/],
-    ["blank owner name", { name: "   " }, /^name:/],
-    ["bad email", { email: "not-an-email" }, /^email:/],
+    ["short pharmacy name", { pharmacyName: "A" }, /Enter the pharmacy name/],
+    ["blank owner name", { name: "   " }, /Enter your name/],
+    ["bad email", { email: "not-an-email" }, /Enter a valid email/],
     ["short password", { password: "1234567" }, /at least 8 characters/],
-    ["over-long password", { password: "x".repeat(73) }, /^password:/],
-    ["unknown currency", { currency: "XXX" }, /^currency:/],
+    ["over-long password", { password: "x".repeat(73) }, /password is too long/],
+    ["unknown currency", { currency: "XXX" }, /^Check the currency\./],
   ])("rejects a %s without writing anything", async (_label, changes, message) => {
     const before = [await count(pharmacies), await count(users)];
     const state = await register({}, signUp(changes));

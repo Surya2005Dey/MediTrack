@@ -1,5 +1,6 @@
 # never upload local secrets or the local database
 .env*
+scripts/test-account.example.json
 .mongo-data
 .next
 node_modules

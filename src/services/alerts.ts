@@ -6,15 +6,32 @@
  * condition comes back it is raised again as unread.
  *
  * Staff can read these, so titles and bodies never contain money amounts.
+ *
+ * Anyone can open a workspace and name an "owner", so the email holds no text that a user typed,
+ * goes to a few people only, and is capped. Otherwise it could be used to write to strangers.
  */
 import { and, eq, sql } from "drizzle-orm";
 import { notifications, pharmacies, users, type NotificationType } from "@/db/schema";
 import { db } from "@/lib/db";
 import { formatDate, units } from "@/lib/format";
 import { mailEnabled, sendMail } from "@/lib/mail";
+import { throttleKey, withinLimits } from "@/lib/throttle";
 import { getInsights, type Insights } from "@/services/insights";
 
 const RETURN_WARNING_DAYS = 14;
+const DAY_MS = 24 * 60 * 60_000;
+const MAX_OWNERS_EMAILED = 5;
+const EMAILS_A_DAY_EACH = 2;
+/** leaves most of a free mail plan's 100 a day for password resets */
+const EMAILS_A_DAY_IN_ALL = 40;
+
+const KINDS: Record<NotificationType, string> = {
+  expired: "Expired stock still on the shelf",
+  expiring: "Batches expiring soon",
+  at_risk: "Batches that may not sell in time",
+  return_window: "Supplier return deadlines",
+  low_stock: "Medicines running low",
+};
 
 export interface Alert {
   key: string;
@@ -155,18 +172,29 @@ export async function runAlertJob(pharmacyId: string) {
       .from(users)
       .where(
         and(eq(users.pharmacyId, pharmacy.id), eq(users.role, "owner"), eq(users.active, true)),
-      );
-    const shown = fresh.slice(0, 50);
+      )
+      .orderBy(users.createdAt, users.id)
+      .limit(MAX_OWNERS_EMAILED);
+    const counts = Object.entries(KINDS)
+      .map(([type, label]) => [label, fresh.filter((a) => a.type === type).length] as const)
+      .filter(([, n]) => n > 0);
     const text = [
-      `New alerts for ${pharmacy.name}:`,
+      "Your pharmacy has new alerts in MediTrack:",
       "",
-      ...shown.map((a) => `- ${a.title}. ${a.body}`),
-      ...(fresh.length > shown.length ? [`…and ${fresh.length - shown.length} more.`] : []),
+      ...counts.map(([label, n]) => `- ${label}: ${n}`),
       "",
-      "Sign in to MediTrack to act on them.",
+      "Sign in to MediTrack to see them and act on them.",
     ].join("\n");
     const subject = `MediTrack: ${fresh.length} new alert${fresh.length === 1 ? "" : "s"}`;
     for (const owner of owners) {
+      const allowed = await withinLimits(
+        [
+          [throttleKey("alert-mail", owner.email), EMAILS_A_DAY_EACH],
+          [throttleKey("alert-mail"), EMAILS_A_DAY_IN_ALL],
+        ],
+        DAY_MS,
+      );
+      if (!allowed) continue;
       if (await sendMail({ to: owner.email, subject, text })) emailed++;
     }
   }

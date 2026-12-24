@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "engines": {
-    "node": ">=22.9"
+    "node": ">=22.9 <25"
   },
   "scripts": {
     "dev": "next dev",

@@ -1,5 +1,7 @@
 # MediTrack
 
+**Live site: <https://meditrack-eight-xi.vercel.app>** (press "Try the demo", no sign-up needed)
+
 Smart medicine inventory and expiry management for small pharmacies. It combines sales speed, batch
 expiry dates and supplier return windows to show how much money is about to be lost, and what to do
 about it today. The idea and architecture are in [docs/PLAN.md](docs/PLAN.md), and the

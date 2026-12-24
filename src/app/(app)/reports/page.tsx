@@ -12,7 +12,7 @@ import {
 } from "lucide-react";
 import { Field, PageHeader } from "@/components/ui";
 import { requireOwner } from "@/lib/auth";
-import { defaultRange, REPORTS, type ReportType } from "@/services/reports";
+import { defaultRange, rangeError, REPORTS, type ReportType } from "@/services/reports";
 
 export const metadata: Metadata = { title: "Reports" };
 
@@ -25,9 +25,16 @@ const ICONS: Record<ReportType, LucideIcon> = {
   losses: Undo2,
 };
 
-export default async function ReportsPage() {
+export default async function ReportsPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ from?: string; to?: string }>;
+}) {
   const user = await requireOwner();
   const range = defaultRange(user.pharmacy.timezone);
+  // set when a download was refused; the message is worked out here, never taken from the address
+  const { from, to } = await searchParams;
+  const problem = from && to ? rangeError({ from, to }) : null;
 
   return (
     <>
@@ -35,6 +42,11 @@ export default async function ReportsPage() {
         title="Reports"
         description="Download as CSV for spreadsheets or PDF for printing."
       />
+      {problem && (
+        <p role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
+          {problem}
+        </p>
+      )}
       <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
         {(Object.keys(REPORTS) as ReportType[]).map((type) => {
           const report = REPORTS[type];

@@ -24,6 +24,8 @@ export interface Ctx {
   pharmacyId: string;
   userId: string;
   userName: string;
+  /** set for staff: they may receive stock, but not reprice what is already on the shelf */
+  keepPrices?: boolean;
 }
 
 const quantity = z.coerce.number().int().positive().max(1_000_000);
@@ -249,6 +251,11 @@ export async function receiveStock(ctx: Ctx, raw: z.input<typeof purchaseInput>)
         .for("update");
       if (existing && existing.expiryDate.getTime() !== expiryDate.getTime())
         throw new AppError(`Batch ${batchNo} already exists with a different expiry date.`);
+
+      if (ctx.keepPrices && existing?.quantity && l.sellPrice !== existing.sellPrice)
+        throw new AppError(
+          `Batch ${batchNo} is already in stock at another selling price. Only the owner can change it.`,
+        );
 
       // Units already on the shelf keep their value: cost is averaged, and the original
       // supplier stays (it decides the return window) while any of its stock remains.

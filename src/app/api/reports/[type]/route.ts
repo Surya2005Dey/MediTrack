@@ -34,7 +34,12 @@ export async function GET(request: Request, { params }: { params: Promise<{ type
   const { ranged, title } = REPORTS[type];
   if (ranged) {
     const problem = rangeError(range);
-    if (problem) return fail(400, problem);
+    if (problem) {
+      // a person sent here by the form sees the message on the page it came from
+      if (request.headers.get("accept")?.includes("text/html"))
+        return Response.redirect(new URL(`/reports?${new URLSearchParams(range)}`, request.url), 303);
+      return fail(400, problem);
+    }
   }
 
   const report = await buildReport(

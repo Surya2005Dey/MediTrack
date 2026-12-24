@@ -21,9 +21,9 @@ import {
 } from "@/services/password-reset";
 
 const registerSchema = z.object({
-  pharmacyName: z.string().trim().min(2).max(100),
-  name: z.string().trim().min(2).max(80),
-  email: z.email().max(200),
+  pharmacyName: z.string().trim().min(2, "Enter the pharmacy name").max(100),
+  name: z.string().trim().min(2, "Enter your name").max(80),
+  email: z.email("Enter a valid email").max(200),
   password: newPassword,
   currency: z.enum(["INR", "USD", "EUR", "GBP", "BDT", "NPR", "PKR", "LKR"]),
   timezone: z.string().max(60),

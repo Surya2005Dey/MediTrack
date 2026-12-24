@@ -108,8 +108,9 @@ const tableNames = Object.values(schema)
 
 /** Everything stored, to prove that a refused request changed nothing. */
 export async function snapshot() {
+  // attempt counters change on refused requests too, and are not anyone's data
   const entries = await Promise.all(
-    tableNames.map(async (name) => {
+    tableNames.filter((name) => name !== "throttles").map(async (name) => {
       const { rows } = await db().execute<{ row: string }>(
         sql`select to_jsonb(t)::text as row from ${sql.identifier(name)} t order by 1`,
       );

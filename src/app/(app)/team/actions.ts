@@ -8,14 +8,32 @@ import { z } from "zod";
 import { users } from "@/db/schema";
 import { requireOwner } from "@/lib/auth";
 import { db, inTransaction } from "@/lib/db";
+import { clientIp } from "@/lib/client-ip";
 import { AppError, toActionError, type ActionState } from "@/lib/errors";
 import { idSchema } from "@/lib/ids";
+import { throttleKey, withinLimits, type Limit } from "@/lib/throttle";
 
 const memberSchema = z.object({
   name: z.string().trim().min(2, "Enter the person's name").max(80),
   email: z.email("Enter a valid email").max(200),
   role: z.enum(["staff", "owner"]),
 });
+
+const DAY_MS = 24 * 60 * 60_000;
+const MAX_TEAM = 20;
+
+/*
+ * Anyone can open a workspace, so adding people and resetting passwords are capped: without a
+ * limit they would reveal which emails are registered, reserve other people's addresses and keep
+ * the server busy hashing passwords.
+ */
+async function limitTeamChanges(scope: string, pharmacyId: string) {
+  const ip = await clientIp();
+  const limits: Limit[] = [[throttleKey(scope, pharmacyId), 10]];
+  if (ip) limits.unshift([throttleKey(scope, ip), 20]);
+  if (!(await withinLimits(limits, DAY_MS)))
+    throw new AppError("Too many team changes today. Try again tomorrow.");
+}
 
 /** 12 readable characters, about 72 bits of randomness */
 const temporaryPassword = () => randomBytes(9).toString("base64url");
@@ -27,6 +45,9 @@ export async function addMember(_: ActionState, formData: FormData): Promise<Act
     if (owner.pharmacy.isDemo) throw new AppError("Adding people is turned off in the demo.");
     const data = memberSchema.parse(Object.fromEntries(formData));
     const email = data.email.toLowerCase();
+    await limitTeamChanges("team-add", owner.pharmacyId);
+    const team = await db().$count(users, eq(users.pharmacyId, owner.pharmacyId));
+    if (team >= MAX_TEAM) throw new AppError(`A pharmacy can have up to ${MAX_TEAM} people.`);
     const [taken] = await db().select({ id: users.id }).from(users).where(eq(users.email, email));
     if (taken) throw new AppError("This email is already registered.");
 
@@ -102,6 +123,7 @@ export async function resetMemberPassword(
     const userId = idSchema.parse(formData.get("userId"));
     if (userId === owner.userId)
       throw new AppError("Change your own password from your account page.");
+    await limitTeamChanges("team-reset", owner.pharmacyId);
 
     const password = temporaryPassword();
     const changed = await db()

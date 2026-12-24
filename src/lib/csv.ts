@@ -8,7 +8,9 @@ const FORMULA_START = /^(\s*[=+\-@]|[\t\r])/;
 
 export function csvCell(value: string | number): string {
   if (typeof value === "number") return String(value);
-  const safe = FORMULA_START.test(value) ? `'${value}` : value;
+  const start = FORMULA_START.test(value) ? `'${value}` : value;
+  // a spreadsheet set to ";" or tab as the separator would split there and run what follows
+  const safe = start.replace(/([;\t]\s*)(?=[=+\-@])/g, "$1'");
   return /[",\r\n]/.test(safe) ? `"${safe.replaceAll('"', '""')}"` : safe;
 }
 

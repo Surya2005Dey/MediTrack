@@ -22,7 +22,9 @@ export function toActionError(err: unknown): ActionState {
     const issue = err.issues[0];
     if (!issue) return { error: "Invalid input" };
     const field = issue.path.join(".");
-    return { error: field ? `${field}: ${issue.message}` : issue.message };
+    // the library's own wording ("Too small: ...") means nothing to a person at a counter
+    if (!field || !/^(Too small|Too big|Invalid)/.test(issue.message)) return { error: issue.message };
+    return { error: `Check the ${field.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase()}.` };
   }
   // the database library wraps the real error, and its message repeats the values that were sent
   const cause = (err as { cause?: { code?: string } })?.cause;

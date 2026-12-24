@@ -46,7 +46,12 @@ export async function receive(input: PurchaseForm): Promise<ActionState> {
     });
 
     await receiveStock(
-      { pharmacyId: user.pharmacyId, userId: user.userId, userName: user.name },
+      {
+        pharmacyId: user.pharmacyId,
+        userId: user.userId,
+        userName: user.name,
+        keepPrices: user.role !== "owner",
+      },
       {
         supplierId: data.supplierId || undefined,
         invoiceNo: data.invoiceNo || undefined,

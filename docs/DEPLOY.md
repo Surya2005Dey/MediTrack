@@ -99,7 +99,15 @@ npx vercel
 ```
 
 Add the settings from step 4 under **Project → Settings → Environment Variables**, choosing the
-**Production** environment only, so that preview builds cannot reach your live data. Then publish:
+**Production** environment only, so that preview builds cannot reach your live data. With
+`.env.local` holding your live `DATABASE_URL`, this sets it and two new secrets for you (needs the
+Vercel command line tool, `npm i -g vercel`):
+
+```powershell
+node scripts/vercel-env.mjs
+```
+
+A project connected to GitHub publishes itself on every push to `main`. Otherwise publish with:
 
 ```powershell
 npx vercel --prod

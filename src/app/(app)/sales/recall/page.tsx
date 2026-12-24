@@ -219,7 +219,7 @@ async function Trace({
                   return (
                     <tr key={b.id}>
                       <td className="font-medium">{medicine?.name ?? "Unknown"}</td>
-                      <td>{medicine?.shelf ?? "-"}</td>
+                      <td>{medicine?.shelf || "-"}</td>
                       <td className="whitespace-nowrap">
                         {formatDate(b.expiryDate)}{" "}
                         {b.expiryDate < today && <span className="badge-red">Expired</span>}

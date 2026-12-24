@@ -96,10 +96,10 @@ describe("createMedicine", () => {
   it.each([
     ["short name", { name: "x" }, /Enter the medicine name/],
     ["missing unit", { unit: " " }, /Enter a unit/],
-    ["negative reorder level", { reorderLevel: -1 }, /^reorderLevel:/],
+    ["negative reorder level", { reorderLevel: -1 }, /^Check the reorder level\./],
     ["fractional reorder level", { reorderLevel: 2.5 }, /Use a whole number/],
-    ["text reorder level", { reorderLevel: "many" }, /^reorderLevel:/],
-    ["huge reorder level", { reorderLevel: 1_000_001 }, /^reorderLevel:/],
+    ["text reorder level", { reorderLevel: "many" }, /^Check the reorder level\./],
+    ["huge reorder level", { reorderLevel: 1_000_001 }, /^Check the reorder level\./],
   ])("rejects a %s", async (_label, changes, message) => {
     await signInAs(a.owner);
     const state = await createMedicine({}, fields(changes));
@@ -279,12 +279,12 @@ describe("adjustBatch", () => {
 
   it.each([
     ["no reason", { reason: "" }, /Choose a reason/],
-    ["unknown reason", { reason: "stolen" }, /^reason:/],
-    ["zero quantity", { quantity: 0 }, /^quantity:/],
-    ["negative quantity", { quantity: -4 }, /^quantity:/],
-    ["fractional quantity", { quantity: 1.5 }, /^quantity:/],
+    ["unknown reason", { reason: "stolen" }, /^Check the reason\./],
+    ["zero quantity", { quantity: 0 }, /^Check the quantity\./],
+    ["negative quantity", { quantity: -4 }, /^Check the quantity\./],
+    ["fractional quantity", { quantity: 1.5 }, /^Check the quantity\./],
     ["more than in stock", { quantity: 11 }, /Only 10 units/],
-    ["bad batch id", { batchId: "1" }, /Invalid id/],
+    ["bad batch id", { batchId: "1" }, /^Check the batch id\./],
   ])("rejects %s", async (_label, changes, message) => {
     const before = await snapshot();
     expect((await adjust(changes)).error).toMatch(message);

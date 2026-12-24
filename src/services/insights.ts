@@ -225,7 +225,9 @@ function buildActions(medicines: MedicineInsight[]): ActionItem[] {
         detail:
           m.stock === 0
             ? "Out of stock."
-            : `Only ${m.stock} left${m.daysOfStock !== null ? `, about ${m.daysOfStock} days` : ""}.`,
+            : m.atRiskQty
+              ? `Only ${m.stock} left, and about ${m.atRiskQty} of them may expire unsold.`
+              : `Only ${m.stock} left${m.daysOfStock !== null ? `, about ${m.daysOfStock} days` : ""}.`,
         value: 0,
         medicineId: m.medicineId,
       });

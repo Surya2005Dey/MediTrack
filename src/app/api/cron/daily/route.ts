@@ -6,7 +6,7 @@ import { reason } from "@/lib/errors";
 import { removeExpiredAttempts } from "@/lib/throttle";
 import { runAlertJob } from "@/services/alerts";
 
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 const digest = (value: string) => createHash("sha256").update(value).digest();
 

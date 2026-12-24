@@ -77,9 +77,9 @@ describe("saveSupplier", () => {
   it.each([
     ["short name", { name: "A" }, /Enter the supplier name/],
     ["bad email", { email: "nope" }, /email/],
-    ["negative lead time", { leadTimeDays: -1 }, /^leadTimeDays:/],
+    ["negative lead time", { leadTimeDays: -1 }, /^Check the lead time days\./],
     ["fractional return window", { returnWindowDays: 1.5 }, /whole number of days/],
-    ["too long return window", { returnWindowDays: 366 }, /^returnWindowDays:/],
+    ["too long return window", { returnWindowDays: 366 }, /^Check the return window days\./],
     ["bad supplier id", { supplierId: "xyz" }, /Invalid id/],
     ["empty supplier id", { supplierId: "" }, /Invalid id/],
   ])("rejects a %s", async (_label, changes, message) => {
@@ -137,7 +137,7 @@ describe("addMember", () => {
   it.each([
     ["short name", { name: "P" }, /Enter the person's name/],
     ["bad email", { email: "priya" }, /Enter a valid email/],
-    ["unknown role", { role: "admin" }, /^role:/],
+    ["unknown role", { role: "admin" }, /^Check the role/],
   ])("rejects a %s", async (_label, changes, message) => {
     const before = await snapshot();
     expect((await add(changes)).error).toMatch(message);
@@ -293,7 +293,19 @@ describe("updateSettings", () => {
     ["coverDays", 1.5],
   ])("rejects a bad %s (%s)", async (field, value) => {
     const before = await snapshot();
-    expect((await updateSettings({}, fields({ [field]: value }))).error).toContain(field);
+    expect((await updateSettings({}, fields({ [field]: value }))).error).toContain(field.replace(/([a-z])([A-Z])/g, "$1 $2").toLowerCase());
     expect(await snapshot()).toBe(before);
+  });
+});
+
+describe("limits against abuse", () => {
+  const add = () =>
+    addMember({}, form({ name: "Extra", email: uniqueEmail("extra"), role: "staff" }));
+
+  it("stops adding people after ten in a day", async () => {
+    const owner = await makeTenant("Busy");
+    await signInAs(owner.owner);
+    for (let i = 0; i < 10; i++) expect((await add()).ok).toBe(true);
+    expect((await add()).error).toContain("Too many team changes");
   });
 });

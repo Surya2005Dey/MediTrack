@@ -4,7 +4,10 @@ const DAY_MS = 86_400_000;
 
 /** (1, "pen") -> "1 pen", (4, "pen") -> "4 pens". Measures such as ml stay as they are. */
 export function units(count: number, unit: string): string {
-  if (count === 1 || /^(ml|l|g|mg|kg)$/i.test(unit)) return `${count} ${unit}`;
+  if (/^(ml|l|g|mg|kg)$/i.test(unit)) return `${count} ${unit}`;
+  // already typed in the plural, such as "tablets"
+  if (/[^s]s$/i.test(unit)) return `${count} ${count === 1 ? unit.slice(0, -1) : unit}`;
+  if (count === 1) return `${count} ${unit}`;
   return `${count} ${unit}${/(s|x|ch|sh)$/i.test(unit) ? "es" : "s"}`;
 }
 
