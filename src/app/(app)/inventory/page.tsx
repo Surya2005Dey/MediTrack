@@ -1,14 +1,17 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { PackagePlus, Pill, Search, SearchX } from "lucide-react";
+import { asc, eq } from "drizzle-orm";
+import { PackagePlus, Pencil, Pill, Search, SearchX } from "lucide-react";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { AddPanel } from "@/components/add-panel";
 import { EmptyState, PageHeader } from "@/components/ui";
+import { suppliers as supplierRows } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
-import { formatDate, formatMoney, units } from "@/lib/format";
+import { db } from "@/lib/db";
+import { formatDate, formatMoney, todayIn, toDateInput, units } from "@/lib/format";
 import { getInsights, type MedicineInsight } from "@/services/insights";
 import { createMedicine } from "./actions";
-import { MedicineFields } from "./medicine-fields";
+import { MedicineFields, StockFields } from "./medicine-fields";
 import { isExpiringSoon, StatusBadges } from "./status-badges";
 
 export const metadata: Metadata = { title: "Inventory" };
@@ -53,9 +56,16 @@ export default async function InventoryPage({
       ? (params.filter as Filter)
       : "all";
 
-  const { medicines } = await getInsights(user.pharmacyId);
+  const [{ medicines }, suppliers] = await Promise.all([
+    getInsights(user.pharmacyId),
+    db()
+      .select({ id: supplierRows.id, name: supplierRows.name })
+      .from(supplierRows)
+      .where(eq(supplierRows.pharmacyId, user.pharmacyId))
+      .orderBy(asc(supplierRows.name)),
+  ]);
   const isOwner = user.role === "owner";
-  const { currency, expiryAlertDays } = user.pharmacy;
+  const { currency, expiryAlertDays, timezone } = user.pharmacy;
   const needle = q.toLowerCase();
   const shown = medicines.filter(
     (m) =>
@@ -79,21 +89,22 @@ export default async function InventoryPage({
         }
       />
 
-      <AddPanel title="Add a medicine" startOpen={medicines.length === 0}>
+      <AddPanel title="Add a medicine or more stock" startOpen={medicines.length === 0}>
         <ActionForm
           action={createMedicine}
           className="grid grid-cols-1 gap-4 border-t border-slate-100 p-4 sm:grid-cols-2 sm:p-5 lg:grid-cols-3"
         >
           <MedicineFields />
+          <StockFields minExpiry={toDateInput(todayIn(timezone))} suppliers={suppliers} />
           <div className="col-span-full">
-            <SubmitButton>Add medicine</SubmitButton>
+            <SubmitButton>Add to inventory</SubmitButton>
           </div>
         </ActionForm>
       </AddPanel>
 
       {medicines.length === 0 ? (
         <EmptyState title="No medicines yet" icon={<Pill />}>
-          Add your first medicine above, then receive its stock.
+          Add your first medicine above, with the stock you have.
         </EmptyState>
       ) : (
         <>
@@ -163,6 +174,26 @@ export default async function InventoryPage({
                           <p className="mt-0.5 text-xs text-slate-500">
                             {[m.genericName, m.form].filter(Boolean).join(" · ")}
                           </p>
+                          <div className="mt-2 flex gap-2">
+                            <Link
+                              href={`/purchases?medicine=${m.medicineId}`}
+                              className="btn-secondary min-h-9 px-2.5 py-1 text-xs whitespace-nowrap"
+                              aria-label={`Add stock of ${m.name}`}
+                            >
+                              <PackagePlus className="size-4" aria-hidden />
+                              Add stock
+                            </Link>
+                            {isOwner && (
+                              <Link
+                                href={`/inventory/${m.medicineId}#edit`}
+                                className="btn-secondary min-h-9 px-2.5 py-1 text-xs whitespace-nowrap"
+                                aria-label={`Edit ${m.name}`}
+                              >
+                                <Pencil className="size-4" aria-hidden />
+                                Edit
+                              </Link>
+                            )}
+                          </div>
                         </td>
                         <td className="whitespace-nowrap text-slate-600">{m.shelf || "—"}</td>
                         <td

@@ -8,6 +8,7 @@ import {
   Info,
   Package,
   PackagePlus,
+  Pencil,
   ShoppingCart,
   TrendingUp,
   TriangleAlert,
@@ -19,9 +20,9 @@ import { adjustments, purchaseLines, saleLines } from "@/db/schema";
 import { requireUser } from "@/lib/auth";
 import { db } from "@/lib/db";
 import { VELOCITY_WINDOW_DAYS, type BatchRisk } from "@/lib/forecast";
-import { formatDate, formatMoney, units } from "@/lib/format";
+import { formatDate, formatMoney, toDateInput, units } from "@/lib/format";
 import { getInsights } from "@/services/insights";
-import { adjustBatch, deleteMedicine, updateMedicine } from "../actions";
+import { adjustBatch, deleteMedicine, updateBatch, updateMedicine } from "../actions";
 import { MedicineFields } from "../medicine-fields";
 import { StatusBadges } from "../status-badges";
 
@@ -98,6 +99,58 @@ function AdjustForm({ b }: { b: BatchRisk }) {
   );
 }
 
+function BatchForm({ b }: { b: BatchRisk }) {
+  return (
+    <ActionForm
+      action={updateBatch}
+      className="grid grid-cols-1 items-end gap-3 rounded-xl border border-slate-200 bg-slate-50/60 p-3 sm:grid-cols-2 sm:p-4 xl:grid-cols-5"
+    >
+      <input type="hidden" name="batchId" value={b.id} />
+      <Field label="Expiry date">
+        <input
+          className="input"
+          name="expiryDate"
+          type="date"
+          required
+          defaultValue={toDateInput(b.expiryDate)}
+        />
+      </Field>
+      <Field label="Batch number">
+        <input
+          className="input font-mono uppercase"
+          name="batchNo"
+          required
+          maxLength={40}
+          defaultValue={b.batchNo}
+        />
+      </Field>
+      <Field label="Cost price per unit">
+        <input
+          className="input"
+          name="costPrice"
+          type="number"
+          required
+          min={0}
+          step="0.01"
+          defaultValue={(b.costPrice / 100).toFixed(2)}
+        />
+      </Field>
+      <Field label="Selling price per unit">
+        <input
+          className="input"
+          name="sellPrice"
+          type="number"
+          required
+          min={0}
+          step="0.01"
+          defaultValue={(b.sellPrice / 100).toFixed(2)}
+        />
+      </Field>
+      <SubmitButton>Save batch</SubmitButton>
+    </ActionForm>
+  );
+}
+
 export default async function MedicinePage({ params }: { params: Promise<{ id: string }> }) {
   const user = await requireUser();
   const { id } = await params;
@@ -131,10 +184,18 @@ export default async function MedicinePage({ params }: { params: Promise<{ id: s
           .filter(Boolean)
           .join(" · ")}
         actions={
-          <Link href={`/purchases?medicine=${m.medicineId}`} className="btn">
-            <PackagePlus className="size-4" aria-hidden />
-            Receive stock
-          </Link>
+          <>
+            {isOwner && (
+              <a href="#edit" className="btn-secondary">
+                <Pencil className="size-4" aria-hidden />
+                Edit
+              </a>
+            )}
+            <Link href={`/purchases?medicine=${m.medicineId}`} className="btn">
+              <PackagePlus className="size-4" aria-hidden />
+              Add stock
+            </Link>
+          </>
         }
       />
       <div className="-mt-3 mb-6">
@@ -218,7 +279,7 @@ export default async function MedicinePage({ params }: { params: Promise<{ id: s
         />
       </div>
       {m.batches.length === 0 ? (
-        <EmptyState title="No stock" icon={<Package />}>Use “Receive stock” to add a batch.</EmptyState>
+        <EmptyState title="No stock" icon={<Package />}>Use “Add stock” to add a batch with its expiry date.</EmptyState>
       ) : (
         <div className="table-wrap">
           <table className="table">
@@ -283,7 +344,7 @@ export default async function MedicinePage({ params }: { params: Promise<{ id: s
       )}
 
       {isOwner && (
-        <section className="card mt-8">
+        <section id="edit" className="card mt-8 scroll-mt-20">
           <h2 className="card-title mb-4">Edit medicine</h2>
           <ActionForm
             action={updateMedicine}
@@ -295,6 +356,31 @@ export default async function MedicinePage({ params }: { params: Promise<{ id: s
               <SubmitButton>Save changes</SubmitButton>
             </div>
           </ActionForm>
+
+          <div className="mt-6 border-t border-slate-100 pt-5">
+            <h3 className="font-semibold text-slate-800">Expiry date and prices</h3>
+            {m.batches.length === 0 ? (
+              <p className="mt-1 text-sm text-slate-600">
+                There is no stock yet, so there is no expiry date.{" "}
+                <Link href={`/purchases?medicine=${m.medicineId}`} className="link underline">
+                  Add stock
+                </Link>{" "}
+                to enter the quantity and expiry date.
+              </p>
+            ) : (
+              <>
+                <p className="mt-1 mb-3 text-sm text-slate-600">
+                  Correct what was typed wrongly for a batch. If the quantity is wrong, use “Add
+                  stock” for more, or “Return or remove” in the batch list for fewer.
+                </p>
+                <div className="space-y-3">
+                  {m.batches.map((b) => (
+                    <BatchForm key={b.id} b={b} />
+                  ))}
+                </div>
+              </>
+            )}
+          </div>
 
           {canDelete && (
             <ActionForm action={deleteMedicine} className="mt-5 border-t border-slate-100 pt-4">

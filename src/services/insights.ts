@@ -24,9 +24,10 @@ export interface MedicineInsight extends MedicineForecast {
   shelf?: string;
   reorderLevel: number;
   stockValue: number; // non-expired stock at cost
+  neverStocked: boolean; // added to the list, but no batch was ever entered
 }
 
-export type ActionType = "write_off" | "return" | "sell_first" | "reorder" | "stop_buying";
+export type ActionType = "add_stock" | "write_off" | "return" | "sell_first" | "reorder" | "stop_buying";
 
 export interface ActionItem {
   id: string; // stable, safe to use as a React key and notification key
@@ -60,7 +61,7 @@ export async function getInsights(pharmacyId: string): Promise<Insights> {
   const today = todayIn(pharmacy.timezone);
   const since = addDays(new Date(), -VELOCITY_WINDOW_DAYS);
 
-  const [medicines, batches, suppliers, sold, everSold, latestSupplied] = await Promise.all([
+  const [medicines, batches, suppliers, sold, everSold, latestSupplied, everStocked] = await Promise.all([
     db()
       .select()
       .from(medicineRows)
@@ -95,7 +96,12 @@ export async function getInsights(pharmacyId: string): Promise<Insights> {
       .from(batchRows)
       .where(and(eq(batchRows.pharmacyId, pharmacyId), isNotNull(batchRows.supplierId)))
       .orderBy(asc(batchRows.medicineId), desc(batchRows.createdAt)),
+    db()
+      .selectDistinct({ medicineId: batchRows.medicineId })
+      .from(batchRows)
+      .where(eq(batchRows.pharmacyId, pharmacyId)),
   ]);
+  const stockedIds = new Set(everStocked.map((r) => r.medicineId));
   const soldIds = new Set(everSold.map((r) => r.medicineId));
   const latestSupplier = new Map(latestSupplied.map((r) => [r.medicineId, r.supplierId!]));
 
@@ -140,6 +146,7 @@ export async function getInsights(pharmacyId: string): Promise<Insights> {
       unit: m.unit,
       shelf: m.shelf ?? undefined,
       reorderLevel: m.reorderLevel,
+      neverStocked: !stockedIds.has(m.id),
       stockValue: forecast.batches.reduce(
         (n, b) => n + (b.expired ? 0 : b.quantity * b.costPrice),
         0,
@@ -213,7 +220,18 @@ function buildActions(medicines: MedicineInsight[]): ActionItem[] {
       }
     }
 
-    if (m.lowStock) {
+    if (m.neverStocked) {
+      // nothing ran out: the stock was never entered, so an order would be a wild guess
+      actions.push({
+        id: `add_stock:${m.medicineId}`,
+        type: "add_stock",
+        priority: 2,
+        title: `Enter the stock of ${m.name}`,
+        detail: "It is in your list, but its quantity and expiry date were not entered yet.",
+        value: 0,
+        medicineId: m.medicineId,
+      });
+    } else if (m.lowStock) {
       actions.push({
         id: `reorder:${m.medicineId}`,
         type: "reorder",

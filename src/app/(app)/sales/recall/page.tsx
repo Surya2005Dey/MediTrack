@@ -1,6 +1,6 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { and, asc, desc, eq, inArray } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or } from "drizzle-orm";
 import {
   ArrowLeft,
   Package,
@@ -96,6 +96,17 @@ async function Trace({
   batchNo: string;
   timezone: string;
 }) {
+  const thisBatch = and(eq(batchRows.pharmacyId, pharmacyId), eq(batchRows.batchNo, batchNo));
+  // Also by the batch itself: records made before its number was corrected hold the old one.
+  const fromBatch = (table: typeof saleLines | typeof purchaseLines | typeof adjustments) =>
+    and(
+      eq(table.pharmacyId, pharmacyId),
+      or(
+        eq(table.batchNo, batchNo),
+        inArray(table.batchId, db().select({ id: batchRows.id }).from(batchRows).where(thisBatch)),
+      ),
+    );
+
   const [batches, soldLines, receivedLines, removals] = await Promise.all([
     db()
       .select({
@@ -105,7 +116,7 @@ async function Trace({
         quantity: batchRows.quantity,
       })
       .from(batchRows)
-      .where(and(eq(batchRows.pharmacyId, pharmacyId), eq(batchRows.batchNo, batchNo))),
+      .where(thisBatch),
     db()
       .select({
         id: saleRows.id,
@@ -118,7 +129,7 @@ async function Trace({
       })
       .from(saleLines)
       .innerJoin(saleRows, eq(saleRows.id, saleLines.saleId))
-      .where(and(eq(saleLines.pharmacyId, pharmacyId), eq(saleLines.batchNo, batchNo)))
+      .where(fromBatch(saleLines))
       .orderBy(desc(saleRows.createdAt), asc(saleLines.lineNo)),
     db()
       .select({
@@ -131,7 +142,7 @@ async function Trace({
       })
       .from(purchaseLines)
       .innerJoin(purchaseRows, eq(purchaseRows.id, purchaseLines.purchaseId))
-      .where(and(eq(purchaseLines.pharmacyId, pharmacyId), eq(purchaseLines.batchNo, batchNo)))
+      .where(fromBatch(purchaseLines))
       .orderBy(desc(purchaseRows.createdAt), asc(purchaseLines.lineNo)),
     db()
       .select({
@@ -143,7 +154,7 @@ async function Trace({
         createdAt: adjustments.createdAt,
       })
       .from(adjustments)
-      .where(and(eq(adjustments.pharmacyId, pharmacyId), eq(adjustments.batchNo, batchNo)))
+      .where(fromBatch(adjustments))
       .orderBy(desc(adjustments.createdAt)),
   ]);
 

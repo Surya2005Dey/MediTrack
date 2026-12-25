@@ -6,7 +6,8 @@ export function isExpiringSoon(m: MedicineInsight, alertDays: number) {
 
 export function StatusBadges({ m, alertDays }: { m: MedicineInsight; alertDays: number }) {
   const badges: [string, string][] = [];
-  if (m.stock === 0) badges.push(["badge-red", "Out of stock"]);
+  if (m.neverStocked) badges.push(["badge-amber", "Stock not entered"]);
+  else if (m.stock === 0) badges.push(["badge-red", "Out of stock"]);
   else if (m.lowStock) badges.push(["badge-amber", "Low stock"]);
   if (m.expiredQty > 0) badges.push(["badge-red", "Expired on shelf"]);
   if (isExpiringSoon(m, alertDays)) badges.push(["badge-amber", "Expiring soon"]);

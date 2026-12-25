@@ -5,6 +5,7 @@ import {
   adjustBatch,
   createMedicine,
   deleteMedicine,
+  updateBatch,
   updateMedicine,
 } from "@/app/(app)/inventory/actions";
 import { receive, type PurchaseForm } from "@/app/(app)/purchases/actions";
@@ -19,6 +20,8 @@ import {
   sales,
 } from "@/db/schema";
 import { db } from "@/lib/db";
+import { toDateInput } from "@/lib/format";
+import { getInsights } from "@/services/insights";
 import { adjustStock, createSale } from "@/services/stock";
 import {
   form,
@@ -96,6 +99,7 @@ describe("createMedicine", () => {
   it.each([
     ["short name", { name: "x" }, /Enter the medicine name/],
     ["missing unit", { unit: " " }, /Enter a unit/],
+    ["quantity typed as the unit", { unit: "18 tablet" }, /only a word/],
     ["negative reorder level", { reorderLevel: -1 }, /^Check the reorder level\./],
     ["fractional reorder level", { reorderLevel: 2.5 }, /Use a whole number/],
     ["text reorder level", { reorderLevel: "many" }, /^Check the reorder level\./],
@@ -110,9 +114,10 @@ describe("createMedicine", () => {
   it("keeps names unique per pharmacy, ignoring case", async () => {
     await signInAs(a.owner);
     await createMedicine({}, fields());
-    expect(await createMedicine({}, fields({ name: "DOLO 650" }))).toEqual({
-      error: "Dolo 650 is already in your inventory.",
-    });
+    expect((await createMedicine({}, fields({ name: "DOLO 650" }))).error).toMatch(
+      /^Dolo 650 is already in your inventory\. To add more of it/,
+    );
+    expect(await medicineCount(a)).toBe(1);
     await signInAs(b.owner);
     expect((await createMedicine({}, fields())).ok).toBe(true);
   });
@@ -125,6 +130,94 @@ describe("createMedicine", () => {
       ),
     );
     expect(await medicineCount(a)).toBe(1);
+  });
+});
+
+describe("a medicine whose stock was never entered", () => {
+  const seen = async () => {
+    const { medicines: list, actions } = await getInsights(a.pharmacyId);
+    return { never: list[0].neverStocked, types: actions.map((x) => x.type) };
+  };
+
+  it("asks for its stock, and only says to reorder once real stock has run out", async () => {
+    await signInAs(a.owner);
+    await createMedicine({}, fields());
+    expect(await seen()).toEqual({ never: true, types: ["add_stock"] });
+
+    const { id } = (await medicinesOf(a))[0];
+    await stockUp(a, line(id, "B1", 200, 5));
+    expect(await seen()).toEqual({ never: false, types: ["reorder"] });
+
+    await sellAction({ lines: [{ medicineId: id, quantity: 5 }] });
+    expect(await seen()).toEqual({ never: false, types: ["reorder"] });
+  });
+});
+
+describe("createMedicine with stock", () => {
+  const stock = (changes: Record<string, string | number> = {}) =>
+    fields({
+      quantity: 18,
+      expiryDate: dateIn(200),
+      batchNo: "pan1",
+      costPrice: "1.25",
+      sellPrice: "2",
+      supplierId: "",
+      ...changes,
+    });
+
+  it("adds the medicine and its first batch together", async () => {
+    await signInAs(a.staff);
+    const state = await createMedicine({}, stock());
+    expect(state).toEqual({ ok: true, message: "Dolo 650 added with 18 tablets in stock." });
+    const [batch] = await batchesOf(a);
+    expect(batch).toMatchObject({ batchNo: "PAN1", quantity: 18, costPrice: 125, sellPrice: 200 });
+    expect(toDateInput(batch.expiryDate)).toBe(dateIn(200));
+  });
+
+  it("puts the stock into a medicine that is already there, and leaves its details alone", async () => {
+    await signInAs(a.owner);
+    await createMedicine({}, fields());
+    const state = await createMedicine({}, stock({ name: "dolo 650", shelf: "Z9" }));
+    expect(state.message).toMatch(/^Dolo 650 was already in your inventory, so 18 tablets went/);
+    await createMedicine({}, stock({ quantity: 2 }));
+    expect(await medicineCount(a)).toBe(1);
+    expect((await medicinesOf(a))[0].shelf).toBe("A1");
+    expect((await batchesOf(a)).map((b) => b.quantity)).toEqual([20]);
+  });
+
+  it("never touches another pharmacy's medicine or supplier", async () => {
+    await signInAs(b.owner);
+    await createMedicine({}, stock());
+    const theirSupplier = await makeSupplier(b, "Theirs");
+    await signInAs(a.owner);
+    const before = await snapshot();
+    expect((await createMedicine({}, stock({ supplierId: theirSupplier }))).error).toBe(
+      "Supplier not found",
+    );
+    expect(await snapshot()).toBe(before);
+    expect((await createMedicine({}, stock())).ok).toBe(true);
+    expect((await batchesOf(b)).map((x) => x.quantity)).toEqual([18]);
+  });
+
+  it.each([
+    ["no expiry date", { expiryDate: "" }, "To add stock, enter the expiry date."],
+    ["no batch number", { batchNo: " " }, "To add stock, enter the batch number."],
+    ["no quantity", { quantity: "" }, "To add stock, enter a whole quantity above zero."],
+    ["no price", { sellPrice: "" }, "To add stock, enter a price such as 12.50."],
+    ["a date in the past", { expiryDate: dateIn(-1) }, "This batch has already expired. Check the expiry date."],
+  ])("saves nothing with %s", async (_label, changes, error) => {
+    await signInAs(a.owner);
+    const before = await snapshot();
+    expect(await createMedicine({}, stock(changes))).toEqual({ error });
+    expect(await snapshot()).toBe(before);
+  });
+
+  it("does not let staff reprice stock this way", async () => {
+    await signInAs(a.owner);
+    await createMedicine({}, stock());
+    await signInAs(a.staff);
+    expect((await createMedicine({}, stock({ sellPrice: "0.01" }))).error).toContain("Only the owner");
+    expect((await batchesOf(a))[0]).toMatchObject({ quantity: 18, sellPrice: 200 });
   });
 });
 
@@ -158,6 +251,70 @@ describe("updateMedicine", () => {
     expect((await updateMedicine({}, fields({ medicineId: mine, name: "crocin" }))).error).toBe(
       "Crocin is already in your inventory.",
     );
+    expect(await snapshot()).toBe(before);
+  });
+});
+
+describe("updateBatch", () => {
+  let medicine: string;
+  let batch: string;
+  const typed = (changes: Record<string, string> = {}) =>
+    form({
+      batchId: batch,
+      batchNo: "right1",
+      expiryDate: dateIn(300),
+      costPrice: "1.50",
+      sellPrice: "3",
+      ...changes,
+    });
+  const batchRow = async () => (await db().select().from(batches).where(eq(batches.id, batch)))[0];
+
+  beforeEach(async () => {
+    medicine = await makeMedicine(a, "Dolo 650");
+    await stockUp(a, line(medicine, "WRONG1", 40, 10));
+    batch = await batchId(a, "WRONG1");
+    await signInAs(a.owner);
+  });
+
+  it("corrects the expiry date, number and prices, and leaves the quantity", async () => {
+    expect(await updateBatch({}, typed())).toEqual({ ok: true, message: "Batch RIGHT1 saved." });
+    const row = await batchRow();
+    expect(row).toMatchObject({ batchNo: "RIGHT1", quantity: 10, costPrice: 150, sellPrice: 300 });
+    expect(toDateInput(row.expiryDate)).toBe(dateIn(300));
+  });
+
+  it("accepts a date that has passed, and the batch can then no longer be sold", async () => {
+    const state = await updateBatch({}, typed({ expiryDate: dateIn(-1) }));
+    expect(state.message).toContain("can no longer be sold");
+    const sale = await sellAction({ lines: [{ medicineId: medicine, quantity: 1 }] });
+    expect(sale).toHaveProperty("error");
+    expect((await batchRow()).quantity).toBe(10);
+  });
+
+  it("refuses a number that another batch of the medicine has", async () => {
+    await stockUp(a, line(medicine, "RIGHT1", 90, 5));
+    const before = await snapshot();
+    expect((await updateBatch({}, typed())).error).toBe(
+      "This medicine already has another batch RIGHT1.",
+    );
+    expect(await snapshot()).toBe(before);
+  });
+
+  it.each([
+    ["no expiry date", { expiryDate: "" }, "Enter the expiry date."],
+    ["a date that does not exist", { expiryDate: "2030-02-31" }, "That expiry date does not exist."],
+    ["no batch number", { batchNo: " " }, "Enter the batch number."],
+    ["a bad price", { sellPrice: "-1" }, "Enter a price such as 12.50."],
+  ])("refuses %s", async (_label, changes, error) => {
+    const before = await snapshot();
+    expect(await updateBatch({}, typed(changes))).toEqual({ error });
+    expect(await snapshot()).toBe(before);
+  });
+
+  it("cannot reach another pharmacy's batch", async () => {
+    await signInAs(b.owner);
+    const before = await snapshot();
+    expect(await updateBatch({}, typed())).toEqual({ error: "Batch not found" });
     expect(await snapshot()).toBe(before);
   });
 });

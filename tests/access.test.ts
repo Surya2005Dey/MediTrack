@@ -7,6 +7,7 @@ import {
   adjustBatch,
   createMedicine,
   deleteMedicine,
+  updateBatch,
   updateMedicine,
 } from "@/app/(app)/inventory/actions";
 import { receive } from "@/app/(app)/purchases/actions";
@@ -97,6 +98,14 @@ const ownerOnly: [string, () => Promise<unknown>][] = [
   ],
   ["deleteMedicine", () => deleteMedicine({}, form({ medicineId: empty }))],
   ["adjustBatch", () => adjustBatch({}, form({ batchId: batch, quantity: 1, reason: "damaged" }))],
+  [
+    "updateBatch",
+    () =>
+      updateBatch(
+        {},
+        form({ batchId: batch, batchNo: "X", expiryDate: dateIn(99), costPrice: 1, sellPrice: 1 }),
+      ),
+  ],
   ["updateSettings", () => updateSettings({}, form(settingsFields))],
   ["saveSupplier (new)", () => saveSupplier({}, form({ ...supplierFields, name: "Sneaky" }))],
   [

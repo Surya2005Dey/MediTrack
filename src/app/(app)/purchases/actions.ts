@@ -4,13 +4,9 @@ import { revalidatePath } from "next/cache";
 import { z, ZodError } from "zod";
 import { requireUser } from "@/lib/auth";
 import { AppError, toActionError, type ActionState } from "@/lib/errors";
-import { isRealDate, parseDateOnly, todayIn, toMinor } from "@/lib/format";
+import { parseDateOnly, todayIn, toMinor } from "@/lib/format";
+import { stockFields } from "@/lib/stock-form";
 import { receiveStock } from "@/services/stock";
-
-const amount = z
-  .string()
-  .trim()
-  .regex(/^\d{1,7}(\.\d{1,2})?$/, "enter a price such as 12.50");
 
 const formSchema = z.object({
   supplierId: z.string(),
@@ -19,14 +15,7 @@ const formSchema = z.object({
     .array(
       z.object({
         medicineId: z.string().min(1, "choose a medicine"),
-        batchNo: z.string().trim().min(1, "enter the batch number").max(40),
-        expiryDate: z
-          .string()
-          .regex(/^\d{4}-\d{2}-\d{2}$/, "enter the expiry date")
-          .refine(isRealDate, "that expiry date does not exist"),
-        quantity: z.string().regex(/^[1-9]\d{0,6}$/, "enter a whole quantity above zero"),
-        costPrice: amount,
-        sellPrice: amount,
+        ...stockFields,
       }),
     )
     .min(1, "Add at least one item")

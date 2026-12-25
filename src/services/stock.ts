@@ -2,7 +2,7 @@
  * All stock changes go through this file.
  * Every function takes a Ctx built from the signed session - never from user input.
  */
-import { and, asc, eq, gt, gte, inArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, gte, inArray, ne, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   adjustments,
@@ -173,161 +173,215 @@ export async function createSale(ctx: Ctx, raw: z.input<typeof saleInput>) {
 
 /** Stock-in. Adds to an existing batch or creates it. */
 export async function receiveStock(ctx: Ctx, raw: z.input<typeof purchaseInput>) {
+  return inTransaction((tx) => receiveStockIn(tx, ctx, raw));
+}
+
+/** The same, as one step of a transaction that is already open. */
+export async function receiveStockIn(tx: Tx, ctx: Ctx, raw: z.input<typeof purchaseInput>) {
   const input = purchaseInput.parse(raw);
   const { pharmacyId } = ctx;
 
-  return inTransaction(async (tx) => {
-    const [supplier] = input.supplierId
-      ? await tx
-          .select()
-          .from(suppliers)
-          .where(and(eq(suppliers.id, input.supplierId), eq(suppliers.pharmacyId, pharmacyId)))
-      : [];
-    if (input.supplierId && !supplier) throw new AppError("Supplier not found");
+  const [supplier] = input.supplierId
+    ? await tx
+        .select()
+        .from(suppliers)
+        .where(and(eq(suppliers.id, input.supplierId), eq(suppliers.pharmacyId, pharmacyId)))
+    : [];
+  if (input.supplierId && !supplier) throw new AppError("Supplier not found");
 
-    const [pharmacy] = await tx
-      .select({ timezone: pharmacies.timezone })
-      .from(pharmacies)
-      .where(eq(pharmacies.id, pharmacyId));
-    if (!pharmacy) throw new AppError("Pharmacy not found");
-    const today = todayIn(pharmacy.timezone);
+  const [pharmacy] = await tx
+    .select({ timezone: pharmacies.timezone })
+    .from(pharmacies)
+    .where(eq(pharmacies.id, pharmacyId));
+  if (!pharmacy) throw new AppError("Pharmacy not found");
+  const today = todayIn(pharmacy.timezone);
 
-    // Locking the medicines stops them being deleted meanwhile, and makes two deliveries of
-    // the same one take turns. This lock strength still lets a sale refer to them.
-    const found = await tx
-      .select({ id: medicines.id, name: medicines.name })
-      .from(medicines)
+  // Locking the medicines stops them being deleted meanwhile, and makes two deliveries of
+  // the same one take turns. This lock strength still lets a sale refer to them.
+  const found = await tx
+    .select({ id: medicines.id, name: medicines.name })
+    .from(medicines)
+    .where(
+      and(
+        eq(medicines.pharmacyId, pharmacyId),
+        inArray(medicines.id, input.lines.map((l) => l.medicineId)),
+      ),
+    )
+    .orderBy(asc(medicines.id))
+    .for("no key update");
+  const names = new Map(found.map((m) => [m.id, m.name]));
+
+  // The batches that may be topped up are locked now, in the same order a sale uses, not in
+  // the order of the invoice: otherwise a sale and a delivery could wait on each other.
+  await tx
+    .select({ id: batches.id })
+    .from(batches)
+    .where(
+      and(
+        eq(batches.pharmacyId, pharmacyId),
+        inArray(batches.medicineId, input.lines.map((l) => l.medicineId)),
+        inArray(batches.batchNo, input.lines.map((l) => l.batchNo.toUpperCase())),
+      ),
+    )
+    .orderBy(
+      asc(batches.medicineId),
+      asc(batches.expiryDate),
+      asc(batches.createdAt),
+      asc(batches.id),
+    )
+    .for("update");
+
+  const lines: Omit<typeof purchaseLines.$inferInsert, "purchaseId">[] = [];
+  for (const l of input.lines) {
+    const name = names.get(l.medicineId);
+    if (name === undefined) throw new AppError("Medicine not found");
+
+    const batchNo = l.batchNo.toUpperCase();
+    const expiryDate = parseDateOnly(l.expiryDate);
+    if (!isRealDate(l.expiryDate)) throw new AppError("Invalid expiry date");
+    if (expiryDate < today)
+      throw new AppError(`Batch ${batchNo} has already expired. Check the expiry date.`);
+
+    const [existing] = await tx
+      .select()
+      .from(batches)
       .where(
         and(
-          eq(medicines.pharmacyId, pharmacyId),
-          inArray(medicines.id, input.lines.map((l) => l.medicineId)),
+          eq(batches.pharmacyId, pharmacyId),
+          eq(batches.medicineId, l.medicineId),
+          eq(batches.batchNo, batchNo),
         ),
       )
-      .orderBy(asc(medicines.id))
-      .for("no key update");
-    const names = new Map(found.map((m) => [m.id, m.name]));
+      .for("update");
+    if (existing && existing.expiryDate.getTime() !== expiryDate.getTime())
+      throw new AppError(`Batch ${batchNo} already exists with a different expiry date.`);
 
-    // The batches that may be topped up are locked now, in the same order a sale uses, not in
-    // the order of the invoice: otherwise a sale and a delivery could wait on each other.
+    if (ctx.keepPrices && existing?.quantity && l.sellPrice !== existing.sellPrice)
+      throw new AppError(
+        `Batch ${batchNo} is already in stock at another selling price. Only the owner can change it.`,
+      );
+
+    // Units already on the shelf keep their value: cost is averaged, and the original
+    // supplier stays (it decides the return window) while any of its stock remains.
+    const held = existing?.quantity ?? 0;
+    const costPrice = Math.round(
+      (held * (existing?.costPrice ?? 0) + l.quantity * l.costPrice) / (held + l.quantity),
+    );
+    const keepSupplier = held > 0 && existing?.supplierId;
+
+    let batchId: string;
+    if (existing) {
+      await tx
+        .update(batches)
+        .set({
+          quantity: held + l.quantity,
+          costPrice,
+          sellPrice: l.sellPrice,
+          // a refilled empty batch must not keep pointing at its old supplier
+          supplierId:
+            supplier && !keepSupplier
+              ? supplier.id
+              : held === 0 && !supplier
+                ? null
+                : existing.supplierId,
+        })
+        .where(and(eq(batches.id, existing.id), eq(batches.pharmacyId, pharmacyId)));
+      batchId = existing.id;
+    } else {
+      const [created] = await tx
+        .insert(batches)
+        .values({
+          pharmacyId,
+          medicineId: l.medicineId,
+          supplierId: supplier?.id,
+          batchNo,
+          expiryDate,
+          quantity: l.quantity,
+          costPrice,
+          sellPrice: l.sellPrice,
+        })
+        .returning({ id: batches.id });
+      batchId = created.id;
+    }
+
+    lines.push({
+      pharmacyId,
+      lineNo: lines.length + 1,
+      medicineId: l.medicineId,
+      batchId,
+      medicineName: name,
+      batchNo,
+      expiryDate,
+      quantity: l.quantity,
+      costPrice: l.costPrice,
+      sellPrice: l.sellPrice,
+    });
+  }
+
+  const [purchase] = await tx
+    .insert(purchases)
+    .values({
+      pharmacyId,
+      supplierId: supplier?.id,
+      supplierName: supplier?.name,
+      invoiceNo: input.invoiceNo || null,
+      totalCost: lines.reduce((n, l) => n + l.quantity * l.costPrice, 0),
+      createdBy: ctx.userId,
+      createdByName: ctx.userName,
+    })
+    .returning();
+  await tx.insert(purchaseLines).values(lines.map((l) => ({ ...l, purchaseId: purchase.id })));
+  return { purchaseId: purchase.id, totalCost: purchase.totalCost };
+}
+
+export const batchCorrection = purchaseInput.shape.lines.element
+  .pick({ batchNo: true, expiryDate: true, costPrice: true, sellPrice: true })
+  .extend({ batchId: id });
+
+/**
+ * Put right what was typed wrongly when a batch came in. Owner only (check in caller).
+ * A date in the past is accepted, because the pack may really have expired: the batch then
+ * stops being sold. Bills and stock-ins already recorded stay as they were issued.
+ */
+export async function correctBatch(pharmacyId: string, raw: z.input<typeof batchCorrection>) {
+  const input = batchCorrection.parse(raw);
+  if (!isRealDate(input.expiryDate)) throw new AppError("Invalid expiry date");
+  const batchNo = input.batchNo.toUpperCase();
+  const own = and(eq(batches.id, input.batchId), eq(batches.pharmacyId, pharmacyId));
+
+  return inTransaction(async (tx) => {
+    const [batch] = await tx.select({ medicineId: batches.medicineId }).from(batches).where(own);
+    if (!batch) throw new AppError("Batch not found");
+    // the medicine first, as a delivery does: it cannot bring in the same number meanwhile
     await tx
+      .select({ id: medicines.id })
+      .from(medicines)
+      .where(and(eq(medicines.id, batch.medicineId), eq(medicines.pharmacyId, pharmacyId)))
+      .for("no key update");
+
+    const [clash] = await tx
       .select({ id: batches.id })
       .from(batches)
       .where(
         and(
           eq(batches.pharmacyId, pharmacyId),
-          inArray(batches.medicineId, input.lines.map((l) => l.medicineId)),
-          inArray(batches.batchNo, input.lines.map((l) => l.batchNo.toUpperCase())),
+          eq(batches.medicineId, batch.medicineId),
+          eq(batches.batchNo, batchNo),
+          ne(batches.id, input.batchId),
         ),
-      )
-      .orderBy(
-        asc(batches.medicineId),
-        asc(batches.expiryDate),
-        asc(batches.createdAt),
-        asc(batches.id),
-      )
-      .for("update");
-
-    const lines: Omit<typeof purchaseLines.$inferInsert, "purchaseId">[] = [];
-    for (const l of input.lines) {
-      const name = names.get(l.medicineId);
-      if (name === undefined) throw new AppError("Medicine not found");
-
-      const batchNo = l.batchNo.toUpperCase();
-      const expiryDate = parseDateOnly(l.expiryDate);
-      if (!isRealDate(l.expiryDate)) throw new AppError("Invalid expiry date");
-      if (expiryDate < today)
-        throw new AppError(`Batch ${batchNo} has already expired. Check the expiry date.`);
-
-      const [existing] = await tx
-        .select()
-        .from(batches)
-        .where(
-          and(
-            eq(batches.pharmacyId, pharmacyId),
-            eq(batches.medicineId, l.medicineId),
-            eq(batches.batchNo, batchNo),
-          ),
-        )
-        .for("update");
-      if (existing && existing.expiryDate.getTime() !== expiryDate.getTime())
-        throw new AppError(`Batch ${batchNo} already exists with a different expiry date.`);
-
-      if (ctx.keepPrices && existing?.quantity && l.sellPrice !== existing.sellPrice)
-        throw new AppError(
-          `Batch ${batchNo} is already in stock at another selling price. Only the owner can change it.`,
-        );
-
-      // Units already on the shelf keep their value: cost is averaged, and the original
-      // supplier stays (it decides the return window) while any of its stock remains.
-      const held = existing?.quantity ?? 0;
-      const costPrice = Math.round(
-        (held * (existing?.costPrice ?? 0) + l.quantity * l.costPrice) / (held + l.quantity),
       );
-      const keepSupplier = held > 0 && existing?.supplierId;
+    if (clash) throw new AppError(`This medicine already has another batch ${batchNo}.`);
 
-      let batchId: string;
-      if (existing) {
-        await tx
-          .update(batches)
-          .set({
-            quantity: held + l.quantity,
-            costPrice,
-            sellPrice: l.sellPrice,
-            // a refilled empty batch must not keep pointing at its old supplier
-            supplierId:
-              supplier && !keepSupplier
-                ? supplier.id
-                : held === 0 && !supplier
-                  ? null
-                  : existing.supplierId,
-          })
-          .where(and(eq(batches.id, existing.id), eq(batches.pharmacyId, pharmacyId)));
-        batchId = existing.id;
-      } else {
-        const [created] = await tx
-          .insert(batches)
-          .values({
-            pharmacyId,
-            medicineId: l.medicineId,
-            supplierId: supplier?.id,
-            batchNo,
-            expiryDate,
-            quantity: l.quantity,
-            costPrice,
-            sellPrice: l.sellPrice,
-          })
-          .returning({ id: batches.id });
-        batchId = created.id;
-      }
-
-      lines.push({
-        pharmacyId,
-        lineNo: lines.length + 1,
-        medicineId: l.medicineId,
-        batchId,
-        medicineName: name,
+    await tx
+      .update(batches)
+      .set({
         batchNo,
-        expiryDate,
-        quantity: l.quantity,
-        costPrice: l.costPrice,
-        sellPrice: l.sellPrice,
-      });
-    }
-
-    const [purchase] = await tx
-      .insert(purchases)
-      .values({
-        pharmacyId,
-        supplierId: supplier?.id,
-        supplierName: supplier?.name,
-        invoiceNo: input.invoiceNo || null,
-        totalCost: lines.reduce((n, l) => n + l.quantity * l.costPrice, 0),
-        createdBy: ctx.userId,
-        createdByName: ctx.userName,
+        expiryDate: parseDateOnly(input.expiryDate),
+        costPrice: input.costPrice,
+        sellPrice: input.sellPrice,
       })
-      .returning();
-    await tx.insert(purchaseLines).values(lines.map((l) => ({ ...l, purchaseId: purchase.id })));
-    return { purchaseId: purchase.id, totalCost: purchase.totalCost };
+      .where(own);
+    return { batchNo };
   });
 }
 

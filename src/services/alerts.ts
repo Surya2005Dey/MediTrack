@@ -97,10 +97,16 @@ export function buildAlerts(insights: Insights, expiryAlertDays: number): Alert[
         // separate key so that running out raises a fresh alert after "low"
         key: `${out ? "out_of_stock" : "low_stock"}:${medicineId}`,
         type: "low_stock",
-        title: out ? `${name} is out of stock` : `${name} is running low`,
-        body: out
-          ? `Order about ${units(m.suggestedOrder, unit)}.`
-          : `${units(m.stock, unit)} left. Order about ${units(m.suggestedOrder, unit)}.`,
+        title: m.neverStocked
+          ? `Enter the stock of ${name}`
+          : out
+            ? `${name} is out of stock`
+            : `${name} is running low`,
+        body: m.neverStocked
+          ? "Its quantity and expiry date were not entered yet."
+          : out
+            ? `Order about ${units(m.suggestedOrder, unit)}.`
+            : `${units(m.stock, unit)} left. Order about ${units(m.suggestedOrder, unit)}.`,
         medicineId,
       });
     }

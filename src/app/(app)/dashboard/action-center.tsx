@@ -31,6 +31,7 @@ const PRIORITY: Record<number, { label: string; badge: string; Icon: LucideIcon;
 };
 
 const TYPE: Record<ActionType, { label: string; Icon: LucideIcon }> = {
+  add_stock: { label: "Enter stock", Icon: PackagePlus },
   write_off: { label: "Remove", Icon: Trash2 },
   return: { label: "Return", Icon: Undo2 },
   sell_first: { label: "Sell first", Icon: ArrowUpToLine },
@@ -98,9 +99,9 @@ export function ActionCenter({
                 </span>
               </span>
             )}
-            {a.type === "reorder" && (
+            {(a.type === "reorder" || a.type === "add_stock") && (
               <Link href={`/purchases?medicine=${a.medicineId}`} className="btn">
-                Stock in
+                Add stock
               </Link>
             )}
             <Link href={`/inventory/${a.medicineId}`} className="btn-secondary">
