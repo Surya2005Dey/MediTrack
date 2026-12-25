@@ -45,6 +45,13 @@ export interface Report {
   summary: [string, Cell][];
 }
 
+/** Indexes of the columns that hold only numbers or money, shown aligned to the right. */
+export function numericColumns({ columns, rows }: Report): number[] {
+  return columns.flatMap((_, i) =>
+    rows.length && rows.every((row) => typeof row[i] !== "string") ? [i] : [],
+  );
+}
+
 export interface DateRange {
   from: string; // yyyy-mm-dd, inclusive, pharmacy's calendar
   to: string;

@@ -6,6 +6,7 @@ import {
   buildReport,
   defaultRange,
   isReportType,
+  numericColumns,
   rangeError,
   REPORTS,
   type Cell,
@@ -82,9 +83,7 @@ export async function GET(request: Request, { params }: { params: Promise<{ type
     summary: report.summary.map(([label, value]) => [label, text(value)]),
     headers: report.columns,
     rows: report.rows.map((row) => row.map(text)),
-    numeric: report.columns.flatMap((_, i) =>
-      report.rows.length && report.rows.every((row) => typeof row[i] !== "string") ? [i] : [],
-    ),
+    numeric: numericColumns(report),
   });
   return new Response(pdf, { headers: { ...headers, "Content-Type": "application/pdf" } });
 }

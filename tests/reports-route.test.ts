@@ -1,13 +1,15 @@
 /* GET /api/reports/[type] */
 import "./next-runtime";
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { renderToStaticMarkup } from "react-dom/server";
+import ReportPage from "@/app/(app)/reports/[type]/page";
 import { GET } from "@/app/api/reports/[type]/route";
 import { eq, sql } from "drizzle-orm";
 import { sales, users } from "@/db/schema";
 import { db } from "@/lib/db";
 import { REPORTS, type ReportType } from "@/services/reports";
 import { adjustStock, createSale, receiveStock } from "@/services/stock";
-import { makeTenant, signInAs, signOut, type Tenant } from "./app-helpers";
+import { makeTenant, redirectOf, signInAs, signOut, type Tenant } from "./app-helpers";
 import {
   batchId,
   dateIn,
@@ -118,6 +120,36 @@ describe("who may download", () => {
     await signInAs(other.owner);
     await db().update(users).set({ active: false }).where(own);
     expect((await get("stock")).status).toBe(401);
+  });
+});
+
+describe("viewing a report on the page", () => {
+  const view = async (type: string, query: Record<string, string> = {}) =>
+    renderToStaticMarkup(
+      await ReportPage({ params: Promise.resolve({ type }), searchParams: Promise.resolve(query) }),
+    );
+
+  it.each(TYPES)("%s: shows the same rows as the download, to the owner only", async (type) => {
+    const html = await view(type, { pharmacyId: b.pharmacyId });
+    expect(html).toContain("Alphamed");
+    expect(html).not.toContain("Beta");
+    expect(html.split("<tbody>")[1].match(/<tr/g)).toHaveLength((await csv(type)).length);
+
+    await signInAs(a.staff);
+    expect(await redirectOf(view(type))).toBe("/dashboard");
+    signOut();
+    expect(await redirectOf(view(type))).toBe("/login");
+  });
+
+  it("explains a wrong range and shows no table", async () => {
+    const html = await view("sales", { from: "2025-03-02", to: "2025-03-01" });
+    expect(html).toContain("after the end date");
+    expect(html).not.toContain("<table");
+  });
+
+  it("says so when there is nothing to show", async () => {
+    await signInAs((await makeTenant("Bare")).owner);
+    expect(await view("sales")).toContain("Nothing in this report");
   });
 });
 

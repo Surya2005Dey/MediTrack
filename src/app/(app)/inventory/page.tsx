@@ -1,7 +1,7 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { asc, eq } from "drizzle-orm";
-import { PackagePlus, Pencil, Pill, Search, SearchX } from "lucide-react";
+import { PackagePlus, Pencil, Pill, SearchX } from "lucide-react";
 import { ActionForm, SubmitButton } from "@/components/action-form";
 import { AddPanel } from "@/components/add-panel";
 import { EmptyState, PageHeader } from "@/components/ui";
@@ -11,6 +11,7 @@ import { db } from "@/lib/db";
 import { formatDate, formatMoney, todayIn, toDateInput, units } from "@/lib/format";
 import { getInsights, type MedicineInsight } from "@/services/insights";
 import { createMedicine } from "./actions";
+import { FilterForm } from "./filter-form";
 import { MedicineFields, StockFields } from "./medicine-fields";
 import { isExpiringSoon, StatusBadges } from "./status-badges";
 
@@ -25,6 +26,16 @@ const FILTERS = {
   over: "Overstocked",
 };
 type Filter = keyof typeof FILTERS;
+
+/** What an empty list means: often it is good news. */
+const EMPTY: Record<Filter, string> = {
+  all: "No medicine found",
+  low: "No medicine is low or out of stock",
+  expiring: "No medicine is expiring soon",
+  expired: "No expired medicine on the shelf",
+  risk: "No medicine is likely to stay unsold",
+  over: "No medicine is overstocked",
+};
 
 function matches(m: MedicineInsight, filter: Filter, alertDays: number) {
   switch (filter) {
@@ -108,46 +119,22 @@ export default async function InventoryPage({
         </EmptyState>
       ) : (
         <>
-          <form
-            className="mb-4 grid grid-cols-[minmax(0,1fr)_auto] gap-2 sm:flex sm:flex-wrap"
-            role="search"
-          >
-            <div className="relative col-span-2 sm:w-80">
-              <Search
-                className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-slate-500"
-                aria-hidden
-              />
-              <input
-                className="input pl-9"
-                type="search"
-                name="q"
-                defaultValue={q}
-                key={`q:${q}`}
-                placeholder="Name, shelf or batch number"
-                aria-label="Search medicines"
-              />
-            </div>
-            <select
-              className="input sm:w-56"
-              name="filter"
-              defaultValue={filter}
-              key={`f:${filter}`}
-              aria-label="Filter by status"
-            >
-              {Object.entries(FILTERS).map(([value, label]) => (
-                <option key={value} value={value}>
-                  {label}
-                </option>
-              ))}
-            </select>
-            <button className="btn-secondary">Search</button>
-          </form>
+          <FilterForm q={q} filter={filter} filters={FILTERS} />
+          {(filter !== "all" || q) && (
+            <p role="status" className="mb-3 text-sm text-slate-600">
+              Showing {shown.length} of {medicines.length}{" "}
+              {medicines.length === 1 ? "medicine" : "medicines"}
+              {filter !== "all" && <>: {FILTERS[filter]}</>}
+              {q && <> matching “{q}”</>}.{" "}
+              <Link href="/inventory" scroll={false} className="link underline">
+                Show all
+              </Link>
+            </p>
+          )}
 
           {shown.length === 0 ? (
-            <EmptyState title="Nothing matches" icon={<SearchX />}>
-              <Link href="/inventory" className="link">
-                Show all medicines
-              </Link>
+            <EmptyState title={q ? "No medicine found" : EMPTY[filter]} icon={<SearchX />}>
+              {q ? "Check the spelling, or choose “All medicines”." : "Your other medicines are still in the list."}
             </EmptyState>
           ) : (
             <div className="table-wrap">

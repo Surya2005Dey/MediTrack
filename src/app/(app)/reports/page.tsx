@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import {
   Boxes,
   CalendarClock,
+  Eye,
   FileSpreadsheet,
   FileText,
   PackageMinus,
@@ -40,7 +41,7 @@ export default async function ReportsPage({
     <>
       <PageHeader
         title="Reports"
-        description="Download as CSV for spreadsheets or PDF for printing."
+        description="View a report here, or download it as CSV for spreadsheets or PDF for printing."
       />
       {problem && (
         <p role="alert" className="mb-4 rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-800">
@@ -95,7 +96,22 @@ export default async function ReportsPage({
                 </div>
               )}
               <div className="mt-auto flex flex-wrap gap-2 border-t border-slate-100 pt-4">
-                <button type="submit" name="format" value="csv" className="btn flex-1 whitespace-nowrap sm:flex-none">
+                {/* first in the form, so the Enter key shows the report instead of downloading it */}
+                <button
+                  type="submit"
+                  formAction={`/reports/${type}`}
+                  aria-label={`View ${report.title}`}
+                  className="btn flex-1 whitespace-nowrap sm:flex-none"
+                >
+                  <Eye className="size-4" aria-hidden />
+                  View
+                </button>
+                <button
+                  type="submit"
+                  name="format"
+                  value="csv"
+                  className="btn-secondary flex-1 whitespace-nowrap sm:flex-none"
+                >
                   <FileSpreadsheet className="size-4" aria-hidden />
                   Download CSV
                 </button>
